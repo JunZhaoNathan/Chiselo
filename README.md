@@ -45,7 +45,7 @@ Chiselo 只修改已有 HTML，不新建网站项目。修改一个元素时，�
 2. Open an existing `.html`, `.htm`, or `.xhtml` file.
 3. Select a visible object, make the adjustment, then review the change before saving or exporting.
 
-Current release: `0.1.27` for Apple Silicon Macs. See the [installation guide](docs/user/INSTALL.md) and [usage guide](docs/user/USAGE.md).
+Current version: `0.1.29` (build 29) for Apple Silicon Macs. See the [installation guide](docs/user/INSTALL.md) and [usage guide](docs/user/USAGE.md).
 
 ## Product Boundary
 
@@ -66,15 +66,16 @@ has already been made.
 - [Install](docs/user/INSTALL.md) and [usage](docs/user/USAGE.md): end-user guides.
 - [Architecture](docs/dev/architecture.md) and [testing](docs/dev/TESTING.md): how the app is built and verified.
 - [Roadmap](docs/dev/ROADMAP.md) and [changelog](docs/dev/CHANGELOG.md): what is next and what changed.
-- [Release notes](docs/releases/RELEASE_NOTES_0.1.27_PREVIEW.md): current packaged build details.
+- [Release notes](docs/releases/RELEASE_NOTES_0.1.29_PREVIEW.md): upgrade changes and validation status.
 
 ## Build From Source
 
-Requirements: macOS 13+, Xcode command-line tools, Swift 5.9+, and Node.js for
-the helper scripts.
+Requirements: macOS 13+, Xcode command-line tools with Swift 6+, and Node.js for
+the helper scripts. The native test suites use Swift Testing and also run with
+Command Line Tools; the application retains Swift 5 language mode.
 
 ```bash
-swift run Chiselo
+./script/build_and_run.sh
 ```
 
 For the complete quality gate:

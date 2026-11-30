@@ -27,7 +27,19 @@ struct ExportHTMLHighFidelity {
                 let renderer = HTMLRenderExporter(html: html, baseURL: input.deletingLastPathComponent())
                 activeRenderer = renderer
 
-                if format == .pdf || format == .imagePPTX {
+                if format == .pdf {
+                    renderer.renderPDFPages { result in
+                        do {
+                            let pages = try result.get()
+                            try HTMLRenderExporter.writeVectorPDF(pages: pages, to: output)
+                            print("Exported vector PDF: \(pages.count) page(s): \(output.path)")
+                            exit(0)
+                        } catch {
+                            fputs("Export failed: \(error.localizedDescription)\n", stderr)
+                            exit(1)
+                        }
+                    }
+                } else if format == .imagePPTX {
                     renderer.renderPages { result in
                         Task { @MainActor in
                             activeRenderer = nil

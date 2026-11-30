@@ -26,3 +26,6 @@ RELEASE-IDENTITY.md
 *.dmg
 *.zip
 *.app/
+
+# Local scratch material is never part of a release.
+/tmp/

@@ -1,7 +1,84 @@
 import AppKit
 import CoreGraphics
 import Foundation
+import ImageIO
+import PDFKit
+import UniformTypeIdentifiers
 import WebKit
+
+final class SafeExportResourceHandler: NSObject, WKURLSchemeHandler {
+    static let documentPath = "/.chiselo-export-document"
+    static let documentURL = URL(string: "chiselo-resource://export\(documentPath)")!
+
+    private let baseDirectory: URL?
+    var documentHTML: String?
+
+    init(baseDirectory: URL?) {
+        self.baseDirectory = baseDirectory?.standardizedFileURL.resolvingSymlinksInPath()
+    }
+
+    func fileURL(for requestURL: URL) -> URL? {
+        guard requestURL.scheme?.lowercased() == "chiselo-resource",
+              requestURL.host?.lowercased() == "export",
+              requestURL.path != Self.documentPath,
+              let baseDirectory,
+              !requestURL.path.contains("\0") else {
+            return nil
+        }
+        let relativePath = String(requestURL.path.dropFirst())
+        guard !relativePath.isEmpty, !relativePath.hasPrefix("/") else { return nil }
+        let candidate = baseDirectory.appendingPathComponent(relativePath)
+            .standardizedFileURL
+            .resolvingSymlinksInPath()
+        let basePath = baseDirectory.path
+        guard basePath == "/" || candidate.path.hasPrefix(basePath + "/") else { return nil }
+        return candidate
+    }
+
+    func webView(_ webView: WKWebView, start urlSchemeTask: WKURLSchemeTask) {
+        guard let requestURL = urlSchemeTask.request.url,
+              requestURL.scheme?.lowercased() == "chiselo-resource",
+              requestURL.host?.lowercased() == "export" else {
+            urlSchemeTask.didFailWithError(URLError(.unsupportedURL))
+            return
+        }
+
+        let data: Data
+        let mimeType: String
+        if requestURL.path == Self.documentPath {
+            guard let documentHTML else {
+                urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+                return
+            }
+            data = Data(documentHTML.utf8)
+            mimeType = "text/html; charset=utf-8"
+        } else {
+            guard let fileURL = fileURL(for: requestURL),
+                  let values = try? fileURL.resourceValues(forKeys: [.isRegularFileKey, .fileSizeKey]),
+                  values.isRegularFile == true,
+                  let size = values.fileSize, size <= 50_000_000,
+                  let fileData = try? Data(contentsOf: fileURL) else {
+                urlSchemeTask.didFailWithError(URLError(.fileDoesNotExist))
+                return
+            }
+            data = fileData
+            mimeType = fileURL.pathExtension.isEmpty
+                ? "application/octet-stream"
+                : (UTType(filenameExtension: fileURL.pathExtension)?.preferredMIMEType ?? "application/octet-stream")
+        }
+        let response = HTTPURLResponse(
+            url: requestURL,
+            statusCode: 200,
+            httpVersion: nil,
+            headerFields: ["Content-Type": mimeType, "X-Content-Type-Options": "nosniff", "Access-Control-Allow-Origin": "*"]
+        )!
+        urlSchemeTask.didReceive(response)
+        urlSchemeTask.didReceive(data)
+        urlSchemeTask.didFinish()
+    }
+
+    func webView(_ webView: WKWebView, stop urlSchemeTask: WKURLSchemeTask) {}
+}
 
 @MainActor
 final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
@@ -76,27 +153,46 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
     private let baseURL: URL?
     private let trustedContent: Bool
     private let webView: WKWebView
+    private var resourceHandler: SafeExportResourceHandler?
     private var renderCompletion: ((Result<[RenderedPage], Error>) -> Void)?
+    private var pdfCompletion: ((Result<[Data], Error>) -> Void)?
     private var editableCompletion: ((Result<[EditablePage], Error>) -> Void)?
     private var renderMode: RenderMode = .rendered
 
     private enum RenderMode {
         case rendered
         case editable
+        case pdf
     }
 
     init(html: String, baseURL: URL?, trustedContent: Bool = false) {
         self.html = html
         self.baseURL = baseURL
         self.trustedContent = trustedContent
-        self.webView = WKWebView(frame: NSRect(x: 0, y: 0, width: 1280, height: 720))
+        let configuration = WKWebViewConfiguration()
+        let handler = SafeExportResourceHandler(baseDirectory: baseURL)
+        configuration.setURLSchemeHandler(handler, forURLScheme: "chiselo-resource")
+        self.resourceHandler = handler
+        self.webView = WKWebView(
+            frame: NSRect(x: 0, y: 0, width: 1280, height: 720),
+            configuration: configuration
+        )
         super.init()
         webView.navigationDelegate = self
+        if #available(macOS 13.3, *) {
+            webView.configuration.preferences.shouldPrintBackgrounds = true
+        }
     }
 
     func renderPages(completion: @escaping (Result<[RenderedPage], Error>) -> Void) {
         renderMode = .rendered
         renderCompletion = completion
+        loadDocument()
+    }
+
+    func renderPDFPages(completion: @escaping (Result<[Data], Error>) -> Void) {
+        renderMode = .pdf
+        pdfCompletion = completion
         loadDocument()
     }
 
@@ -128,23 +224,44 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
                 }
 
                 self.webView.configuration.userContentController.add(ruleList)
-                self.webView.loadHTMLString(Self.safeRenderShell(for: self.html), baseURL: self.baseURL)
+                do {
+                    let shell = try Self.safeRenderShell(for: self.html)
+                    self.resourceHandler?.documentHTML = shell
+                    self.webView.load(URLRequest(url: SafeExportResourceHandler.documentURL))
+                } catch {
+                    self.finishCurrentExport(with: error)
+                }
             }
         }
     }
 
     func webView(_ webView: WKWebView, didFinish navigation: WKNavigation!) {
         Task { @MainActor in
-            try? await Task.sleep(nanoseconds: 700_000_000)
-            _ = try? await webView.evaluateJavaScript(Self.exportStabilityScript)
-            try? await Task.sleep(nanoseconds: 120_000_000)
-            switch renderMode {
-            case .rendered:
-                collectAndCapturePages()
-            case .editable:
-                collectEditablePages()
+            do {
+                _ = try await webView.evaluateJavaScript(Self.exportStabilityScript)
+                _ = try await webView.callAsyncJavaScript(Self.exportReadinessScript, contentWorld: .page)
+                switch renderMode {
+                case .rendered, .pdf:
+                    collectAndCapturePages()
+                case .editable:
+                    collectEditablePages()
+                }
+            } catch {
+                finishCurrentExport(with: error)
             }
         }
+    }
+
+    func webView(_ webView: WKWebView, didFail navigation: WKNavigation!, withError error: Error) {
+        finishCurrentExport(with: error)
+    }
+
+    func webView(_ webView: WKWebView, didFailProvisionalNavigation navigation: WKNavigation!, withError error: Error) {
+        finishCurrentExport(with: error)
+    }
+
+    func webViewWebContentProcessDidTerminate(_ webView: WKWebView) {
+        finishCurrentExport(with: ExportError.noPages)
     }
 
     private func collectAndCapturePages() {
@@ -152,62 +269,144 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
             guard let self else { return }
 
             if let error {
-                self.finishRendered(.failure(error))
+                self.finishCurrentExport(with: error)
                 return
             }
 
             let count = result as? Int ?? 0
             guard count > 0 else {
-                self.finishRendered(.failure(ExportError.noPages))
+                self.finishCurrentExport(with: ExportError.noPages)
                 return
             }
 
-            self.capturePage(index: 0, count: count, pages: [])
+            if self.renderMode == .pdf {
+                self.capturePDFPage(index: 0, count: count, pages: [])
+            } else {
+                self.capturePage(index: 0, count: count, pages: [])
+            }
         }
     }
 
+    private func capturePDFPage(index: Int, count: Int, pages: [Data]) {
+        guard index < count else {
+            let callback = pdfCompletion
+            pdfCompletion = nil
+            callback?(.success(pages))
+            return
+        }
+        Task { @MainActor in
+            do {
+                let geometry = try await preparedPageGeometry(index: index)
+                let config = WKPDFConfiguration()
+                config.rect = CGRect(
+                    x: max(0, geometry.x),
+                    y: max(0, geometry.y),
+                    width: geometry.width,
+                    height: geometry.height
+                )
+                let data = try await webView.pdf(configuration: config)
+                capturePDFPage(index: index + 1, count: count, pages: pages + [data])
+            } catch {
+                finishCurrentExport(with: error)
+            }
+        }
+    }
+
+    static func writeVectorPDF(pages: [Data], to url: URL) throws {
+        let output = PDFDocument()
+        for data in pages {
+            guard let document = PDFDocument(data: data), document.pageCount > 0 else {
+                throw ExportError.pdfCreationFailed
+            }
+            for index in 0..<document.pageCount {
+                guard let page = document.page(at: index) else { throw ExportError.pdfCreationFailed }
+                output.insert(page, at: output.pageCount)
+            }
+        }
+        guard output.pageCount > 0, let data = output.dataRepresentation() else { throw ExportError.pdfCreationFailed }
+        try data.write(to: url, options: .atomic)
+    }
+
     private func capturePage(index: Int, count: Int, pages: [RenderedPage]) {
-        if index >= count {
+        guard index < count else {
             finishRendered(.success(pages))
             return
         }
 
-        webView.evaluateJavaScript(Self.preparePageScript(index: index)) { [weak self] result, error in
-            guard let self else { return }
-
-            if let error {
-                self.finishRendered(.failure(error))
-                return
-            }
-
-            let info = result as? [String: Any]
-            let width = CGFloat(info?["width"] as? Double ?? 1280)
-            let height = CGFloat(info?["height"] as? Double ?? 720)
-            self.webView.setFrameSize(NSSize(width: width, height: height))
-
-            Task { @MainActor in
-                try? await Task.sleep(nanoseconds: 150_000_000)
+        Task { @MainActor in
+            do {
+                let geometry = try await preparedPageGeometry(index: index)
                 let config = WKSnapshotConfiguration()
-                config.rect = NSRect(x: 0, y: 0, width: width, height: height)
-                self.webView.takeSnapshot(with: config) { image, error in
-                    if let error {
-                        self.finishRendered(.failure(error))
-                        return
+                config.rect = NSRect(
+                    x: max(0, geometry.x),
+                    y: max(0, geometry.y),
+                    width: geometry.width,
+                    height: geometry.height
+                )
+                let image: NSImage = try await withCheckedThrowingContinuation { continuation in
+                    webView.takeSnapshot(with: config) { image, error in
+                        if let error {
+                            continuation.resume(throwing: error)
+                        } else if let image {
+                            continuation.resume(returning: image)
+                        } else {
+                            continuation.resume(throwing: ExportError.pngEncodingFailed)
+                        }
                     }
-
-                    guard let tiff = image?.tiffRepresentation,
-                          let rep = NSBitmapImageRep(data: tiff),
-                          let pngData = rep.representation(using: .png, properties: [:]) else {
-                        self.finishRendered(.failure(ExportError.pngEncodingFailed))
-                        return
-                    }
-
-                    var nextPages = pages
-                    nextPages.append(RenderedPage(index: index + 1, width: width, height: height, pngData: pngData))
-                    self.capturePage(index: index + 1, count: count, pages: nextPages)
                 }
+                guard let tiff = image.tiffRepresentation,
+                      let rep = NSBitmapImageRep(data: tiff),
+                      let pngData = rep.representation(using: .png, properties: [:]) else {
+                    throw ExportError.pngEncodingFailed
+                }
+
+                var nextPages = pages
+                nextPages.append(RenderedPage(
+                    index: index + 1,
+                    width: geometry.width,
+                    height: geometry.height,
+                    pngData: pngData
+                ))
+                capturePage(index: index + 1, count: count, pages: nextPages)
+            } catch {
+                finishRendered(.failure(error))
             }
         }
+    }
+
+    private func preparedPageGeometry(index: Int) async throws -> PageGeometry {
+        var geometry = try await evaluatePageGeometry(index: index)
+        for _ in 0..<3 {
+            webView.setFrameSize(NSSize(width: geometry.width, height: geometry.height))
+            let resized = try await evaluatePageGeometry(index: index)
+            let isStable = abs(resized.width - geometry.width) <= 1
+                && abs(resized.height - geometry.height) <= 1
+                && abs(resized.x - geometry.x) <= 1
+                && abs(resized.y - geometry.y) <= 1
+            geometry = resized
+            if isStable { return geometry }
+        }
+        webView.setFrameSize(NSSize(width: geometry.width, height: geometry.height))
+        return geometry
+    }
+
+    private func evaluatePageGeometry(index: Int) async throws -> PageGeometry {
+        let result = try await webView.callAsyncJavaScript(Self.preparePageScript(index: index), contentWorld: .page)
+        guard let info = result as? [String: Any],
+              let x = info["x"] as? Double, x.isFinite,
+              let y = info["y"] as? Double, y.isFinite,
+              let width = info["width"] as? Double, width.isFinite, width > 0,
+              let height = info["height"] as? Double, height.isFinite, height > 0 else {
+            throw ExportError.invalidPageDimensions
+        }
+        return PageGeometry(x: CGFloat(x), y: CGFloat(y), width: CGFloat(width), height: CGFloat(height))
+    }
+
+    private struct PageGeometry {
+        var x: CGFloat
+        var y: CGFloat
+        var width: CGFloat
+        var height: CGFloat
     }
 
     private func collectEditablePages() {
@@ -273,6 +472,10 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
             finishRendered(.failure(error))
         case .editable:
             finishEditable(.failure(error))
+        case .pdf:
+            let callback = pdfCompletion
+            pdfCompletion = nil
+            callback?(.failure(error))
         }
     }
 
@@ -331,8 +534,8 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
         try xml(packageRelsXML(), to: rels.appendingPathComponent(".rels"))
         try xml(corePropsXML(), to: docProps.appendingPathComponent("core.xml"))
         try xml(appPropsXML(slideCount: pages.count), to: docProps.appendingPathComponent("app.xml"))
-        let slideWidthEMU = Int64(first.width * 914400 / 96)
-        let slideHeightEMU = Int64(first.height * 914400 / 96)
+        let slideWidthEMU = dimensionEMU(Double(first.width))
+        let slideHeightEMU = dimensionEMU(Double(first.height))
         try xml(presentationXML(slideCount: pages.count, widthEMU: slideWidthEMU, heightEMU: slideHeightEMU), to: ppt.appendingPathComponent("presentation.xml"))
         try xml(presentationRelsXML(slideCount: pages.count), to: pptRels.appendingPathComponent("presentation.xml.rels"))
         try xml(themeXML(), to: theme.appendingPathComponent("theme1.xml"))
@@ -346,14 +549,11 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
             try xml(slideRelsXML(index: page.index), to: slideRels.appendingPathComponent("slide\(page.index).xml.rels"))
         }
 
-        if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
-        }
-
-        try runZip(in: tempRoot, output: url)
+        try writeZipAtomically(in: tempRoot, output: url)
     }
 
-    static func writeEditablePPTX(pages: [EditablePage], to url: URL, baseURL: URL? = nil) throws {
+    static func writeEditablePPTX(pages inputPages: [EditablePage], to url: URL, baseURL: URL? = nil) throws {
+        let pages = sanitizedPages(inputPages)
         guard let first = pages.first else { throw ExportError.noPages }
         let tempRoot = FileManager.default.temporaryDirectory
             .appendingPathComponent("ChiseloEditablePPTX-\(UUID().uuidString)", isDirectory: true)
@@ -379,18 +579,28 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
         }
 
         var imageRelationshipsBySlide: [Int: [EditableImageRelationship]] = [:]
+        var imagePayloadsBySource: [String: ImagePayload] = [:]
+        var mediaFileNamesBySource: [String: String] = [:]
         for page in pages {
             var relationships: [EditableImageRelationship] = []
             var nextRelationshipIndex = 2
 
             for object in page.objects where object.kind == "image" {
-                guard let source = object.imageSource,
-                      let payload = imagePayload(for: source, baseURL: baseURL) else {
-                    continue
+                guard let source = object.imageSource else { continue }
+
+                let fileName: String
+                if let existingFileName = mediaFileNamesBySource[source] {
+                    fileName = existingFileName
+                } else {
+                    guard let payload = imagePayloadsBySource[source] ?? imagePayload(for: source, baseURL: baseURL) else {
+                        continue
+                    }
+                    fileName = "slide\(page.index)-image\(object.id).\(payload.fileExtension)"
+                    try payload.data.write(to: media.appendingPathComponent(fileName))
+                    imagePayloadsBySource[source] = payload
+                    mediaFileNamesBySource[source] = fileName
                 }
 
-                let fileName = "slide\(page.index)-image\(object.id).\(payload.fileExtension)"
-                try payload.data.write(to: media.appendingPathComponent(fileName))
                 relationships.append(
                     EditableImageRelationship(
                         objectID: object.id,
@@ -408,8 +618,8 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
         try xml(packageRelsXML(), to: rels.appendingPathComponent(".rels"))
         try xml(corePropsXML(), to: docProps.appendingPathComponent("core.xml"))
         try xml(appPropsXML(slideCount: pages.count), to: docProps.appendingPathComponent("app.xml"))
-        let slideWidthEMU = Int64(first.width * emuPerPixel)
-        let slideHeightEMU = Int64(first.height * emuPerPixel)
+        let slideWidthEMU = dimensionEMU(first.width)
+        let slideHeightEMU = dimensionEMU(first.height)
         try xml(presentationXML(slideCount: pages.count, widthEMU: slideWidthEMU, heightEMU: slideHeightEMU), to: ppt.appendingPathComponent("presentation.xml"))
         try xml(presentationRelsXML(slideCount: pages.count), to: pptRels.appendingPathComponent("presentation.xml.rels"))
         try xml(themeXML(), to: theme.appendingPathComponent("theme1.xml"))
@@ -427,16 +637,189 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
             try xml(editableSlideRelsXML(imageRelationships: relationships), to: slideRels.appendingPathComponent("slide\(page.index).xml.rels"))
         }
 
-        if FileManager.default.fileExists(atPath: url.path) {
-            try FileManager.default.removeItem(at: url)
-        }
-
-        try runZip(in: tempRoot, output: url)
+        try writeZipAtomically(in: tempRoot, output: url)
     }
 
-    private struct ImagePayload {
+    struct ImagePayload {
         var data: Data
         var fileExtension: String
+    }
+
+    private final class SVGPayloadValidator: NSObject, XMLParserDelegate {
+        private static let forbiddenElements: Set<String> = [
+            "script", "foreignobject", "iframe", "object", "embed", "audio", "video",
+            "animate", "animatemotion", "animatetransform", "set", "discard"
+        ]
+        private static let allowedDataImagePrefixes = [
+            "data:image/png;base64,", "data:image/jpeg;base64,", "data:image/jpg;base64,",
+            "data:image/gif;base64,", "data:image/webp;base64,"
+        ]
+
+        private(set) var isValid = true
+        private var elementNames: [String] = []
+        private var styleText = ""
+
+        func parser(
+            _ parser: XMLParser,
+            didStartElement elementName: String,
+            namespaceURI: String?,
+            qualifiedName qName: String?,
+            attributes attributeDict: [String: String]
+        ) {
+            let name = localName(qName ?? elementName)
+            if elementNames.isEmpty && name != "svg" { isValid = false }
+            if Self.forbiddenElements.contains(name) { isValid = false }
+            if name == "style" { styleText = "" }
+            elementNames.append(name)
+
+            for (key, value) in attributeDict {
+                let attributeName = localName(key)
+                let lowerValue = value.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if attributeName.hasPrefix("on") { isValid = false }
+                if attributeName == "href" || attributeName == "src" {
+                    let isFragment = lowerValue.hasPrefix("#")
+                    let isRasterData = Self.allowedDataImagePrefixes.contains(where: lowerValue.hasPrefix)
+                    if !isFragment && !isRasterData { isValid = false }
+                }
+                if lowerValue.contains("url(") && isUnsafeCSS(lowerValue) { isValid = false }
+                if (attributeName == "style" || elementNames.last == "style") && isUnsafeCSS(lowerValue) {
+                    isValid = false
+                }
+            }
+        }
+
+        func parser(_ parser: XMLParser, foundCharacters string: String) {
+            if elementNames.last == "style" {
+                styleText += string
+                if isUnsafeCSS(string.lowercased()) { isValid = false }
+            }
+        }
+
+        func parser(_ parser: XMLParser, didEndElement elementName: String, namespaceURI: String?, qualifiedName qName: String?) {
+            let name = localName(qName ?? elementName)
+            if name == "style" && isUnsafeCSS(styleText.lowercased()) { isValid = false }
+            styleText = ""
+            if !elementNames.isEmpty { elementNames.removeLast() }
+        }
+
+        func parser(_ parser: XMLParser, foundDOCTYPEWithName name: String, publicID: String?, systemID: String?) {
+            isValid = false
+        }
+
+        func parser(_ parser: XMLParser, foundProcessingInstructionWithTarget target: String, data: String?) {
+            isValid = false
+        }
+
+        private func localName(_ value: String) -> String {
+            value.split(separator: ":").last?.lowercased() ?? value.lowercased()
+        }
+
+        private func isUnsafeCSS(_ value: String) -> Bool {
+            if value.contains("\\")
+                || value.contains("@import")
+                || value.contains("expression(")
+                || value.contains("behavior:")
+                || value.contains("-moz-binding")
+                || value.contains("javascript:")
+                || value.contains("data:") {
+                return true
+            }
+
+            var remaining = value
+            while let range = remaining.range(of: "url(") {
+                let valueStart = range.upperBound
+                guard let closeRange = remaining.range(of: ")", range: valueStart..<remaining.endIndex) else {
+                    return true
+                }
+                let target = remaining[valueStart..<closeRange.lowerBound].trimmingCharacters(in: .whitespacesAndNewlines)
+                if !target.hasPrefix("#") { return true }
+                remaining = String(remaining[closeRange.upperBound...])
+            }
+            return false
+        }
+    }
+
+    private static func sanitizedPages(_ pages: [EditablePage]) -> [EditablePage] {
+        var usedIndices = Set<Int>()
+        return pages.enumerated().map { offset, inputPage in
+            var page = inputPage
+            page.width = finiteClamp(page.width, 1...100_000, fallback: 1280)
+            page.height = finiteClamp(page.height, 1...100_000, fallback: 720)
+            page.backgroundAlpha = finiteClamp(page.backgroundAlpha, 0...1, fallback: 1)
+            page.backgroundGradient = sanitizedGradient(page.backgroundGradient)
+            let requestedIndex = min(max(inputPage.index, 1), 1_000_000_000)
+            if usedIndices.contains(requestedIndex) {
+                var candidate = offset + 1
+                while usedIndices.contains(candidate) { candidate += 1 }
+                page.index = candidate
+            } else {
+                page.index = requestedIndex
+            }
+            usedIndices.insert(page.index)
+
+            var usedObjectIDs = Set<Int>()
+            page.objects = page.objects.enumerated().map { objectOffset, inputObject in
+                var object = sanitizedObject(inputObject)
+                if usedObjectIDs.contains(object.id) {
+                    object.id = -objectOffset - 1
+                    while usedObjectIDs.contains(object.id) { object.id -= 1 }
+                }
+                usedObjectIDs.insert(object.id)
+                return object
+            }
+            return page
+        }
+    }
+
+    private static func sanitizedObject(_ input: EditableObject) -> EditableObject {
+        var object = input
+        object.id = Int(finiteClamp(Double(input.id), -1_000_000_000...1_000_000_000, fallback: 0))
+        object.x = finiteClamp(input.x, -1_000_000...1_000_000, fallback: 0)
+        object.y = finiteClamp(input.y, -1_000_000...1_000_000, fallback: 0)
+        object.width = finiteClamp(input.width, 0...1_000_000, fallback: 0)
+        object.height = finiteClamp(input.height, 0...1_000_000, fallback: 0)
+        object.rotate = finiteClamp(input.rotate, -3_600...3_600, fallback: 0)
+        object.opacity = finiteClamp(input.opacity, 0...1, fallback: 1)
+        object.fillAlpha = finiteClamp(input.fillAlpha, 0...1, fallback: 1)
+        object.fillGradient = sanitizedGradient(input.fillGradient)
+        object.borderAlpha = finiteClamp(input.borderAlpha, 0...1, fallback: 1)
+        object.borderWidth = finiteClamp(input.borderWidth, 0...1_000_000, fallback: 0)
+        object.radius = finiteClamp(input.radius, 0...1_000_000, fallback: 0)
+        object.shadowAlpha = finiteClamp(input.shadowAlpha, 0...1, fallback: 0)
+        object.shadowBlur = finiteClamp(input.shadowBlur, 0...1_000_000, fallback: 0)
+        object.shadowDistance = finiteClamp(input.shadowDistance, 0...1_000_000, fallback: 0)
+        object.shadowAngle = finiteClamp(input.shadowAngle, -3_600...3_600, fallback: 0)
+        object.paddingLeft = finiteClamp(input.paddingLeft, 0...1_000_000, fallback: 0)
+        object.paddingTop = finiteClamp(input.paddingTop, 0...1_000_000, fallback: 0)
+        object.paddingRight = finiteClamp(input.paddingRight, 0...1_000_000, fallback: 0)
+        object.paddingBottom = finiteClamp(input.paddingBottom, 0...1_000_000, fallback: 0)
+        object.fontSize = finiteClamp(input.fontSize, 1...2_000, fallback: 16)
+        object.lineHeight = finiteClamp(input.lineHeight, 0...10_000, fallback: 19.2)
+        object.textAlpha = finiteClamp(input.textAlpha, 0...1, fallback: 1)
+        return object
+    }
+
+    private static func sanitizedGradient(_ input: EditableGradient?) -> EditableGradient? {
+        guard let input else { return nil }
+        var gradient = input
+        gradient.angle = finiteClamp(input.angle, -36_000...36_000, fallback: 0)
+        gradient.stops = input.stops.map { stop in
+            var stop = stop
+            stop.alpha = finiteClamp(stop.alpha, 0...1, fallback: 1)
+            stop.position = finiteClamp(stop.position, 0...1, fallback: 0)
+            return stop
+        }
+        return gradient
+    }
+
+    private static func finiteClamp(_ value: Double, _ range: ClosedRange<Double>, fallback: Double) -> Double {
+        let safeValue = value.isFinite ? value : min(range.upperBound, max(range.lowerBound, fallback))
+        return min(range.upperBound, max(range.lowerBound, safeValue))
+    }
+
+    private static func dimensionEMU(_ value: Double) -> Int64 {
+        let pixels = finiteClamp(Double(value), 1...100_000, fallback: 1280)
+        return Int64((pixels * emuPerPixel).rounded())
     }
 
     private struct EditableImageRelationship {
@@ -455,43 +838,65 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
           "resource-type": ["document", "image", "style-sheet", "script", "font", "media", "svg-document", "raw"]
         },
         "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^file:",
+          "resource-type": ["document", "image", "style-sheet", "script", "font", "media", "svg-document", "raw"]
+        },
+        "action": { "type": "block" }
+      },
+      {
+        "trigger": {
+          "url-filter": "^filesystem:",
+          "resource-type": ["document", "image", "style-sheet", "script", "font", "media", "svg-document", "raw"]
+        },
+        "action": { "type": "block" }
       }
     ]
     """
 
-    private static func safeRenderShell(for html: String) -> String {
+    private static func safeRenderShell(for html: String) throws -> String {
         let sourceBase64 = Data(html.utf8).base64EncodedString()
+        #if SWIFT_PACKAGE
+        let safetyURL = Bundle.module.url(forResource: "runtime-safety", withExtension: "js")
+            ?? Bundle.module.url(forResource: "runtime-safety", withExtension: "js", subdirectory: "Resources/Editor")
+        #else
+        let safetyURL: URL? = URL(fileURLWithPath: #filePath).deletingLastPathComponent()
+            .appendingPathComponent("Resources/Editor/runtime-safety.js")
+        #endif
+        // If the sanitizer is unavailable, fail closed instead of loading HTML.
+        guard let safetyURL, let safety = try? String(contentsOf: safetyURL, encoding: .utf8), !safety.isEmpty else {
+            throw ExportError.safeRenderPolicyUnavailable
+        }
         return """
         <!doctype html>
         <html><head><meta charset="utf-8"></head><body><script>
+        \(safety)
         (() => {
           const source = new TextDecoder().decode(Uint8Array.from(atob('\(sourceBase64)'), byte => byte.charCodeAt(0)));
-          const parsed = new DOMParser().parseFromString(source, 'text/html');
-          const nodes = [parsed.documentElement, ...parsed.querySelectorAll('*')];
-          const urlAttributes = ['href', 'src', 'xlink:href', 'action', 'formaction', 'data'];
-
-          for (const node of nodes) {
-            if (node.matches?.('script')) node.setAttribute('type', 'application/x-chiselo-blocked');
-            for (const attribute of [...(node.attributes || [])]) {
-              if (/^on[a-z0-9_-]+$/i.test(attribute.name)) node.removeAttribute(attribute.name);
-            }
-            for (const name of urlAttributes) {
-              const value = node.getAttribute?.(name) || '';
-              if (/^\\s*javascript:/i.test(value)) node.removeAttribute(name);
-            }
-            if (node.matches?.('meta[http-equiv]') && /^refresh$/i.test(node.getAttribute('http-equiv') || '')) {
-              node.removeAttribute('http-equiv');
-            }
-            if (node.matches?.('iframe')) node.setAttribute('sandbox', '');
-          }
-
-          const doctype = /^\\s*<!doctype\\b/i.test(source) ? '<!doctype html>\\n' : '';
-          document.open();
-          document.write(doctype + parsed.documentElement.outerHTML);
-          document.close();
+          const safe = window.ChiseloRuntimeSafety.prepareHTML(source);
+          const parsed = new DOMParser().parseFromString(safe, 'text/html');
+          const base = parsed.createElement('base');
+          base.href = 'chiselo-resource://export/';
+          parsed.head.prepend(base);
+          document.replaceChild(document.importNode(parsed.documentElement, true), document.documentElement);
         })();
         </script></body></html>
         """
+    }
+
+    private static func writeZipAtomically(in root: URL, output: URL) throws {
+        let temporaryURL = output.deletingLastPathComponent()
+            .appendingPathComponent(".chiselo-export-\(UUID().uuidString).pptx")
+        defer { try? FileManager.default.removeItem(at: temporaryURL) }
+
+        try runZip(in: root, output: temporaryURL)
+        if FileManager.default.fileExists(atPath: output.path) {
+            _ = try FileManager.default.replaceItemAt(output, withItemAt: temporaryURL)
+        } else {
+            try FileManager.default.moveItem(at: temporaryURL, to: output)
+        }
     }
 
     private static func runZip(in root: URL, output: URL) throws {
@@ -511,6 +916,7 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
     private static let collectScript = """
     (() => {
       const pages = exportPageNodes();
+      window.__chiseloExportPages = pages;
       if (pages.length) return pages.length;
       return document.body ? 1 : 0;
 
@@ -548,6 +954,8 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
       style.textContent = `
         html { scroll-behavior: auto !important; }
         *, *::before, *::after {
+          -webkit-print-color-adjust: exact !important;
+          print-color-adjust: exact !important;
           animation-play-state: paused !important;
           transition-property: none !important;
           transition-duration: 0s !important;
@@ -558,15 +966,55 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
       for (const video of document.querySelectorAll('video')) {
         try { video.pause(); } catch {}
       }
+      window.__chiseloWaitForExportLayout = async (measure) => {
+        const signature = () => JSON.stringify(measure());
+        let previous = signature();
+        let stableCount = 0;
+        const started = performance.now();
+        await new Promise((resolve) => {
+          const timer = setInterval(() => {
+            const current = signature();
+            stableCount = current === previous ? stableCount + 1 : 0;
+            previous = current;
+            if (stableCount >= 2 || performance.now() - started >= 1000) {
+              clearInterval(timer);
+              resolve();
+            }
+          }, 32);
+        });
+      };
       window.scrollTo(0, 0);
       return true;
     })();
     """
 
+    private static let exportReadinessScript = """
+      let timeoutID = null;
+      const deadline = new Promise((resolve) => {
+        timeoutID = setTimeout(resolve, 5000);
+      });
+      const ready = (async () => {
+        if (document.fonts) await document.fonts.ready;
+        await Promise.all([...document.images].map(async (image) => {
+          try {
+            if (image.complete && image.naturalWidth > 0 && image.decode) await image.decode();
+          } catch {}
+        }));
+        await window.__chiseloWaitForExportLayout(() => [
+          document.documentElement.scrollWidth,
+          document.documentElement.scrollHeight,
+          document.body?.scrollWidth || 0,
+          document.body?.scrollHeight || 0
+        ]);
+      })();
+      await Promise.race([ready, deadline]);
+      if (timeoutID !== null) clearTimeout(timeoutID);
+      return true;
+    """
+
     private static func preparePageScript(index: Int) -> String {
         """
-        (() => {
-          const pages = exportPageNodes();
+          const pages = window.__chiseloExportPages || exportPageNodes();
           let target = pages[\(index)];
           let style = document.getElementById('__chiselo_export_style');
           if (!style) {
@@ -593,11 +1041,23 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
             `;
           }
 
+          // Hide viewport and nested scrollbars without expanding or clipping
+          // the author's scroll containers differently from the page layout.
+          style.textContent += `
+            * { scrollbar-width: none !important; }
+            ::-webkit-scrollbar { display: none !important; width: 0 !important; height: 0 !important; }
+          `;
           window.scrollTo(0, 0);
+          await window.__chiseloWaitForExportLayout(() => {
+            const current = target.getBoundingClientRect();
+            return [current.x, current.y, current.width, current.height];
+          });
           const rect = target.getBoundingClientRect();
           return {
-            width: Math.max(640, Math.ceil(rect.width || document.documentElement.scrollWidth || 1280)),
-            height: Math.max(360, Math.ceil(rect.height || document.documentElement.scrollHeight || 720))
+            x: rect.left + window.scrollX,
+            y: rect.top + window.scrollY,
+            width: Math.max(1, Math.ceil(rect.width || document.documentElement.scrollWidth || 1280)),
+            height: Math.max(1, Math.ceil(rect.height || document.documentElement.scrollHeight || 720))
           };
 
           function exportPageNodes() {
@@ -620,7 +1080,6 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
             const rect = node.getBoundingClientRect();
             return rect.width >= 240 && rect.height >= 160;
           }
-        })();
         """
     }
 
@@ -835,6 +1294,14 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
         return `data:image/svg+xml;base64,${btoa(binary)}`;
       }
 
+      function imageSource(element) {
+        const current = element.currentSrc || element.src || element.getAttribute("src") || "";
+        if (current) return current;
+        const marked = element.getAttribute("data-chiselo-safe-url-src") || "";
+        const separator = marked.indexOf(":");
+        return separator >= 0 ? marked.slice(separator + 1) : marked;
+      }
+
       function normalizedRect(element, pageRect) {
         const rect = element.getBoundingClientRect();
         return {
@@ -1041,7 +1508,7 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
 
           if (tagUpper === "IMG") {
             const object = baseObject(element, pageRect, "image");
-            object.imageSource = element.currentSrc || element.src || element.getAttribute("src") || "";
+            object.imageSource = imageSource(element);
             object.text = element.alt || "";
             objects.push(object);
             continue;
@@ -1509,35 +1976,58 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
         max(0, min(1, value))
     }
 
-    private static func xmlEscape(_ value: String) -> String {
-        value
-            .replacingOccurrences(of: "&", with: "&amp;")
-            .replacingOccurrences(of: "<", with: "&lt;")
-            .replacingOccurrences(of: ">", with: "&gt;")
-            .replacingOccurrences(of: "\"", with: "&quot;")
-            .replacingOccurrences(of: "'", with: "&apos;")
+    static func xmlEscape(_ value: String) -> String {
+        value.unicodeScalars.map { scalar -> String in
+            switch scalar.value {
+            case 0x9, 0xA, 0xD, 0x20...0xD7FF, 0xE000...0xFFFD, 0x10000...0x10FFFF:
+                return String(scalar)
+            default:
+                return "\u{FFFD}"
+            }
+        }.joined()
+        .replacingOccurrences(of: "&", with: "&amp;")
+        .replacingOccurrences(of: "<", with: "&lt;")
+        .replacingOccurrences(of: ">", with: "&gt;")
+        .replacingOccurrences(of: "\"", with: "&quot;")
+        .replacingOccurrences(of: "'", with: "&apos;")
     }
 
     private static func imagePayload(for source: String, baseURL: URL?) -> ImagePayload? {
         if source.lowercased().hasPrefix("data:") {
+            guard source.count <= 70_000_000 else { return nil }
             return dataURLImagePayload(source)
         }
 
-        guard let url = URL(string: source, relativeTo: baseURL)?.absoluteURL else {
+        guard let baseURL, baseURL.isFileURL,
+              let url = URL(string: source, relativeTo: baseURL)?.absoluteURL else {
             return nil
         }
 
-        guard let data = try? Data(contentsOf: url) else {
+        let normalizedURL: URL
+        if url.scheme?.lowercased() == "chiselo-resource" {
+            guard let fileURL = SafeExportResourceHandler(baseDirectory: baseURL).fileURL(for: url) else {
+                return nil
+            }
+            normalizedURL = fileURL
+        } else {
+            guard url.isFileURL else { return nil }
+            normalizedURL = url.standardizedFileURL.resolvingSymlinksInPath()
+        }
+        let normalizedBasePath = baseURL.standardizedFileURL.resolvingSymlinksInPath().path
+        guard normalizedBasePath == "/" || normalizedURL.path.hasPrefix(normalizedBasePath + "/") else { return nil }
+
+        guard let values = try? normalizedURL.resourceValues(forKeys: [.fileSizeKey, .isRegularFileKey]),
+              values.isRegularFile == true,
+              let fileSize = values.fileSize,
+              fileSize <= 50_000_000,
+              let data = try? Data(contentsOf: normalizedURL) else {
             return nil
         }
 
-        let fileExtension = normalizedImageExtension(url.pathExtension)
-            ?? inferredImageExtension(from: data)
-            ?? "png"
-        return pptCompatibleImagePayload(data: data, fileExtension: fileExtension)
+        return pptCompatibleImagePayload(data: data)
     }
 
-    private static func dataURLImagePayload(_ source: String) -> ImagePayload? {
+    static func dataURLImagePayload(_ source: String) -> ImagePayload? {
         guard let commaIndex = source.firstIndex(of: ",") else { return nil }
         let metadataStart = source.index(source.startIndex, offsetBy: 5)
         let metadata = String(source[metadataStart..<commaIndex]).lowercased()
@@ -1551,30 +2041,84 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
         }
 
         guard let data else { return nil }
-        let mimeType = metadata.components(separatedBy: ";").first ?? ""
-        let fileExtension = imageExtension(forMIMEType: mimeType)
-            ?? inferredImageExtension(from: data)
-            ?? "png"
-        return pptCompatibleImagePayload(data: data, fileExtension: fileExtension)
+        return pptCompatibleImagePayload(data: data)
     }
 
-    private static func pptCompatibleImagePayload(data: Data, fileExtension: String) -> ImagePayload {
-        let normalizedExtension = fileExtension.lowercased()
-        if ["svg", "webp"].contains(normalizedExtension),
-           let pngData = rasterizedPNG(from: data) {
-            return ImagePayload(data: pngData, fileExtension: "png")
+    static func pptCompatibleImagePayload(data: Data) -> ImagePayload? {
+        guard data.count <= 50_000_000 else { return nil }
+        if looksLikeSVG(data: data) {
+            return safeSVGImagePayload(data)
         }
 
-        return ImagePayload(data: data, fileExtension: normalizedExtension)
+        guard let source = CGImageSourceCreateWithData(data as CFData, nil),
+              let typeIdentifier = CGImageSourceGetType(source),
+              let imageType = UTType(typeIdentifier as String),
+              imageType.conforms(to: .image) else {
+            return nil
+        }
+
+        if imageType.conforms(to: .svg) {
+            return safeSVGImagePayload(data)
+        }
+
+        guard let properties = CGImageSourceCopyPropertiesAtIndex(source, 0, nil) as? [CFString: Any],
+              let pixelWidth = properties[kCGImagePropertyPixelWidth] as? Int,
+              let pixelHeight = properties[kCGImagePropertyPixelHeight] as? Int,
+              pixelWidth > 0, pixelHeight > 0,
+              pixelWidth <= 50_000, pixelHeight <= 50_000,
+              pixelWidth <= 100_000_000 / pixelHeight,
+              CGImageSourceCreateImageAtIndex(source, 0, nil) != nil else {
+            return nil
+        }
+
+        let detectedExtension = imageType.preferredFilenameExtension?.lowercased()
+        if ["png", "jpg", "jpeg", "gif"].contains(detectedExtension ?? "") {
+            return ImagePayload(
+                data: data,
+                fileExtension: detectedExtension == "jpeg" ? "jpg" : (detectedExtension ?? "png")
+            )
+        }
+
+        guard let pngData = rasterizedPNG(from: data) else { return nil }
+        return ImagePayload(data: pngData, fileExtension: "png")
+    }
+
+    private static func looksLikeSVG(data: Data) -> Bool {
+        String(decoding: data.prefix(2_048), as: UTF8.self)
+            .lowercased()
+            .contains("<svg")
+    }
+
+    static func safeSVGImagePayload(_ data: Data) -> ImagePayload? {
+        guard data.count <= 5_000_000 else { return nil }
+        let parser = XMLParser(data: data)
+        let validator = SVGPayloadValidator()
+        parser.delegate = validator
+        parser.shouldProcessNamespaces = true
+        parser.shouldResolveExternalEntities = false
+        guard parser.parse(), validator.isValid else { return nil }
+
+        guard let image = NSImage(data: data),
+              image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0,
+              image.size.width <= 50_000, image.size.height <= 50_000,
+              image.size.width <= 100_000_000 / image.size.height else {
+            return nil
+        }
+
+        guard let pngData = rasterizedPNG(from: data) else { return nil }
+        return ImagePayload(data: pngData, fileExtension: "png")
     }
 
     private static func rasterizedPNG(from data: Data) -> Data? {
-        guard let image = NSImage(data: data) else { return nil }
-        let naturalWidth = max(1, image.size.width)
-        let naturalHeight = max(1, image.size.height)
-        let scale = min(2, max(1, 2400 / max(naturalWidth, naturalHeight)))
-        let pixelsWide = max(1, Int((naturalWidth * scale).rounded()))
-        let pixelsHigh = max(1, Int((naturalHeight * scale).rounded()))
+        guard let image = NSImage(data: data),
+              image.size.width.isFinite, image.size.height.isFinite,
+              image.size.width > 0, image.size.height > 0 else {
+            return nil
+        }
+        let scale = min(2, 2400 / max(image.size.width, image.size.height))
+        let pixelsWide = max(1, Int((image.size.width * scale).rounded()))
+        let pixelsHigh = max(1, Int((image.size.height * scale).rounded()))
 
         guard let bitmap = NSBitmapImageRep(
             bitmapDataPlanes: nil,
@@ -1604,57 +2148,6 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
         NSGraphicsContext.restoreGraphicsState()
 
         return bitmap.representation(using: .png, properties: [:])
-    }
-
-    private static func imageExtension(forMIMEType mimeType: String) -> String? {
-        switch mimeType.lowercased() {
-        case "image/png":
-            return "png"
-        case "image/jpeg", "image/jpg":
-            return "jpg"
-        case "image/gif":
-            return "gif"
-        case "image/svg+xml":
-            return "svg"
-        case "image/webp":
-            return "webp"
-        default:
-            return nil
-        }
-    }
-
-    private static func normalizedImageExtension(_ fileExtension: String) -> String? {
-        switch fileExtension.lowercased() {
-        case "png":
-            return "png"
-        case "jpg", "jpeg":
-            return "jpg"
-        case "gif":
-            return "gif"
-        case "svg", "svgz":
-            return "svg"
-        case "webp":
-            return "webp"
-        default:
-            return nil
-        }
-    }
-
-    private static func inferredImageExtension(from data: Data) -> String? {
-        if data.starts(with: [0x89, 0x50, 0x4E, 0x47]) {
-            return "png"
-        }
-        if data.starts(with: [0xFF, 0xD8, 0xFF]) {
-            return "jpg"
-        }
-        if data.starts(with: [0x47, 0x49, 0x46]) {
-            return "gif"
-        }
-        if let prefix = String(data: data.prefix(256), encoding: .utf8),
-           prefix.lowercased().contains("<svg") {
-            return "svg"
-        }
-        return nil
     }
 
     private static func slideMasterRelsXML() -> String {
@@ -1766,6 +2259,7 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
 
     enum ExportError: LocalizedError {
         case noPages
+        case invalidPageDimensions
         case pngEncodingFailed
         case imageDecodeFailed
         case pdfCreationFailed
@@ -1778,6 +2272,8 @@ final class HTMLRenderExporter: NSObject, WKNavigationDelegate {
             switch self {
             case .noPages:
                 return "No pages or slides were found."
+            case .invalidPageDimensions:
+                return "A page has invalid dimensions and cannot be rendered safely."
             case .pngEncodingFailed:
                 return "Could not encode page snapshot as PNG."
             case .imageDecodeFailed:

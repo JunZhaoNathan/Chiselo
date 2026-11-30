@@ -18,6 +18,7 @@ struct WebEditorView: NSViewRepresentable {
         let webView = DropAwareWebView(frame: .zero, configuration: configuration)
         webView.navigationDelegate = context.coordinator
         webView.editorModel = model
+        context.coordinator.editorWebView = webView
         context.coordinator.editorURL = editorIndexURL()
         webView.allowsMagnification = false
         webView.setValue(false, forKey: "drawsBackground")
@@ -41,19 +42,40 @@ struct WebEditorView: NSViewRepresentable {
 
     final class Coordinator: NSObject, WKScriptMessageHandler, WKNavigationDelegate {
         private weak var model: EditorModel?
+        fileprivate weak var editorWebView: DropAwareWebView?
 
         init(model: EditorModel) {
             self.model = model
         }
 
         func userContentController(_ userContentController: WKUserContentController, didReceive message: WKScriptMessage) {
-            guard message.name == "chiselo",
-                  let body = message.body as? [String: Any],
-                  let model else {
+            guard let body = message.body as? [String: Any],
+                  let model,
+                  let editorWebView,
+                  HTMLRuntimeSecurityPolicy.allowsBridgeMessage(
+                    name: message.name,
+                    body: body,
+                    isMainFrame: message.frameInfo.isMainFrame,
+                    frameURL: message.frameInfo.request.url,
+                    documentURL: editorWebView.url,
+                    mode: editorWebView.runtimeSecurityMode,
+                    editorURL: editorURL
+                  ) else {
                 return
             }
 
-            Task { @MainActor in
+            let trustedEditorURL = editorURL
+            Task { @MainActor [weak model, weak editorWebView] in
+                guard let model,
+                      let editorWebView,
+                      HTMLRuntimeSecurityPolicy.allowsNavigation(
+                        to: editorWebView.url,
+                        isMainFrame: true,
+                        mode: editorWebView.runtimeSecurityMode,
+                        editorURL: trustedEditorURL
+                      ) else {
+                    return
+                }
                 model.handleBridgeMessage(body)
             }
         }
@@ -72,11 +94,12 @@ struct WebEditorView: NSViewRepresentable {
             decidePolicyFor navigationAction: WKNavigationAction,
             decisionHandler: @escaping (WKNavigationActionPolicy) -> Void
         ) {
-            guard let editorWebView = webView as? DropAwareWebView else {
+            guard let editorWebView = webView as? DropAwareWebView,
+                  let targetFrame = navigationAction.targetFrame else {
                 decisionHandler(.cancel)
                 return
             }
-            let isMainFrame = navigationAction.targetFrame?.isMainFrame ?? false
+            let isMainFrame = targetFrame.isMainFrame
             let allowed = HTMLRuntimeSecurityPolicy.allowsNavigation(
                 to: navigationAction.request.url,
                 isMainFrame: isMainFrame,

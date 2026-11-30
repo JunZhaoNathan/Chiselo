@@ -36,9 +36,15 @@ In `高级` mode, `动态兼容` can be enabled for a trusted file that needs Ja
 
 ## Layout Modes
 
-`Free` mode writes fixed positioning and gives HTML a direct visual layout editing feel.
+`Free` mode writes absolute positioning for objects that are already outside document flow. Existing flow, Flex, and Grid items retain their original slot and use visual transforms when moved or resized, including in Free mode.
 
-`Transform` mode writes `transform: translate(...)` and is gentler when preserving the original document flow matters.
+`Transform` mode moves and scales the selected object without rewriting its layout width, height, or box sizing. Existing stylesheet transforms and transform origins are retained.
+
+Text, font, border, and padding edits protect the current block's outer dimensions. Direct Grid items also pin their parent's current track sizes; this preserves the current arrangement but should be reviewed at other responsive widths. Excess text is clipped and reported in preflight, and the inspector identifies protected frames. Undo restores the original layout and content together.
+
+Inline text such as `span`, `strong`, and `a` keeps native line wrapping, including while typing. The surrounding paragraph is protected when possible. To move or resize these fragments, select the containing paragraph using **父级**; geometry controls are disabled on non-replaced inline fragments. Selection and entering text editing alone do not add permanent layout locks.
+
+Typing and ordinary style/geometry edits retain the cached canvas dimensions and origin. Deliberate structural changes and responsive preview changes can refresh the canvas. Explicit margin, display, positioning, source/CSS rule, and parent layout edits still change document flow; the editor does not promise that every CSS operation leaves all other elements unchanged.
 
 Chiselo shows detected page or canvas boundaries with center reference lines and ruler ticks. Dragging or resizing objects can snap to the detected page edges and center lines for more precise page-level adjustment.
 
@@ -107,9 +113,11 @@ With the module selected, use `同宽`, `同高`, `横等距`, and `纵等距` t
 ## Export
 
 - HTML: clean edited document with Chiselo temporary attributes removed.
-- PDF: high-fidelity visual final output.
+- PDF: native WebKit PDF with selectable/searchable text and clickable links. Individual visual effects may still be rasterized by WebKit.
 - PPTX: best-effort object-editable delivery file.
 
 PPTX preflight highlights merged tables, SVG/vector graphics, object overlap, overflow, and missing resources because those areas most often need manual review in PowerPoint.
 
 PDF is the fidelity fallback when a delivery format cannot represent a CSS effect as editable objects.
+
+In 0.1.28, switching tabs preserves undo/redo and HTML comparison baselines. First-edit backup information appears without a modal dialog. Saving an HTML-only change leaves local CSS files untouched; editing a unique CSS rule updates that rule while preserving the rest of the stylesheet source.

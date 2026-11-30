@@ -28,13 +28,21 @@ final class ChiseloAppDelegate: NSObject, NSApplicationDelegate {
 struct ChiseloApp: App {
     @NSApplicationDelegateAdaptor(ChiseloAppDelegate.self) private var appDelegate
     @StateObject private var model = EditorModel()
-    private let updaterController: SPUStandardUpdaterController? = {
-        guard Bundle.main.bundleURL.pathExtension == "app" else { return nil }
-        return SPUStandardUpdaterController(
-            startingUpdater: true,
-            updaterDelegate: nil,
-            userDriverDelegate: nil
+    private let updater: SPUUpdater? = {
+        guard SparkleUpdateConfiguration.isAvailable(in: .main) else { return nil }
+        let updater = SPUUpdater(
+            hostBundle: .main,
+            applicationBundle: .main,
+            userDriver: ChiseloUpdateUserDriver(hostBundle: .main, delegate: nil),
+            delegate: nil
         )
+        do {
+            try updater.start()
+            return updater
+        } catch {
+            NSLog("Chiselo updater could not start: %@", error.localizedDescription)
+            return nil
+        }
     }()
 
     var body: some Scene {
@@ -57,8 +65,8 @@ struct ChiseloApp: App {
         .commands {
             CommandMenu("Chiselo") {
                 Button("检查更新…") {
-                    if let updaterController {
-                        updaterController.checkForUpdates(nil)
+                    if let updater {
+                        updater.checkForUpdates()
                     } else {
                         showPackagedUpdaterNotice()
                     }
@@ -143,8 +151,8 @@ struct ChiseloApp: App {
 
     private func showPackagedUpdaterNotice() {
         let alert = NSAlert()
-        alert.messageText = "调试运行无法检查更新"
-        alert.informativeText = "Sparkle 热更新检查只在打包后的 Chiselo.app 中启用。正式安装包会通过 appcast 自动识别新版本。"
+        alert.messageText = "当前构建未配置应用内更新"
+        alert.informativeText = "请使用包含完整更新配置的正式安装包，通过“检查更新…”获取新版本。开发运行包不启用自动更新。"
         alert.alertStyle = .informational
         alert.addButton(withTitle: "OK")
         alert.runModal()

@@ -79,6 +79,7 @@
     "alignItems",
     "gap",
     "flexWrap",
+    "textTransform",
     "whiteSpace"
   ]);
 
@@ -115,6 +116,9 @@
   let lastHTMLTreeSignature = "";
   let lastHTMLDiagnosticsSignature = "";
   let directStylesheetWritebackCount = 0;
+  // CSSOM serialization is lossy. Track only linked stylesheets that have
+  // received an intentional edit so untouched files keep their source bytes.
+  let directDirtyStylesheetKeys = new Set();
   let directVisualBaseline = null;
   let directVisualBaselineTimer = null;
   let htmlTreeTextCache = null;
@@ -137,9 +141,15 @@
   let historyCoalesceUntil = 0;
   let suppressHistory = false;
   let documentDirtyPosted = false;
+  let documentDirtyRevision = 0;
+  let directLoadRevision = 0;
+  let cancelDirectFrameWrite = null;
+  let bridgeSessionID = "";
   let directRuntimeMode = "safe";
+  let directIntegrityToken = "";
   let directOriginalSource = "";
   let directDocumentModified = false;
+  let directSaveRevision = 0;
   const editorGeometry = window.ChiseloEditorGeometry.create({
     minSize: MIN_SIZE,
     snapDistance: SNAP_DISTANCE
@@ -445,12 +455,12 @@
     const handler = window.webkit?.messageHandlers?.chiselo;
     if (!handler) return;
 
-    const body = { type, ...payload };
+    const body = { type, sessionID: bridgeSessionID, ...payload };
     try {
       handler.postMessage(body);
     } catch {
       try {
-        handler.postMessage(sanitizeBridgeValue(body) || { type });
+        handler.postMessage(sanitizeBridgeValue(body) || { type, sessionID: bridgeSessionID });
       } catch {
         // Browser preview fallback.
       }
@@ -513,6 +523,46 @@
       nextUndoLabel: nextUndo?.label || null,
       nextRedoLabel: nextRedo?.label || null
     };
+  }
+
+  function serializableVisualBaseline() {
+    if (!directVisualBaseline) return null;
+    return {
+      capturedAt: directVisualBaseline.capturedAt || 0,
+      entries: [...(directVisualBaseline.entries || new Map()).entries()],
+      stylesheetRules: [...(directVisualBaseline.stylesheetRules || new Map()).entries()]
+    };
+  }
+
+  function getHistorySnapshot() {
+    return {
+      past: historyPast,
+      future: historyFuture,
+      slideIndex: currentSlideIndex,
+      saveRevision: directSaveRevision,
+      visualBaseline: serializableVisualBaseline()
+    };
+  }
+
+  function restoreHistorySnapshot(snapshot) {
+    if (!snapshot || typeof snapshot !== "object") return false;
+    historyPast = Array.isArray(snapshot.past) ? snapshot.past : [];
+    historyFuture = Array.isArray(snapshot.future) ? snapshot.future : [];
+    resetHistoryCoalescing();
+    if (editorMode === "deck" && Number.isInteger(snapshot.slideIndex)) selectSlide(snapshot.slideIndex);
+    directSaveRevision = Number(snapshot.saveRevision) || 0;
+    const baseline = snapshot.visualBaseline;
+    if (baseline && Array.isArray(baseline.entries) && Array.isArray(baseline.stylesheetRules)) {
+      directVisualBaseline = {
+        capturedAt: Number(baseline.capturedAt) || 0,
+        entries: new Map(Array.isArray(baseline.entries) ? baseline.entries : []),
+        stylesheetRules: new Map(Array.isArray(baseline.stylesheetRules) ? baseline.stylesheetRules : [])
+      };
+    } else {
+      directVisualBaseline = null;
+    }
+    postHistoryChanged();
+    return true;
   }
 
   function postHistoryChanged() {
@@ -587,7 +637,7 @@
 
   function scheduleDirectLayoutRefresh() {
     if (editorMode !== "html") return;
-    if (activeDirectTextEditNode?.isConnected) {
+    if (activeDirectTextEditNode?.isConnected || activeGesture?.mode === "html") {
       clearTimeout(directLayoutTimer);
       directLayoutTimer = null;
       return;
@@ -595,8 +645,11 @@
     clearTimeout(directLayoutTimer);
     const delay = 40;
     directLayoutTimer = setTimeout(() => {
+      if (activeDirectTextEditNode?.isConnected || activeGesture?.mode === "html") return;
       collapseDirectQuickActions();
-      fitStage({ preserveScale: true });
+      // Ordinary typing/style/geometry edits keep the stage and its origin.
+      // A deliberate structural operation may invalidate the cached canvas.
+      if (!directCanvasSize) fitStage({ preserveScale: true });
       updatePageBoundaryOverlay();
       updateSelectionBox();
     }, delay);
@@ -732,9 +785,9 @@
   }
 
   function markDocumentDirty() {
-    if (documentDirtyPosted) return;
     documentDirtyPosted = true;
-    postMessage("documentDirty");
+    documentDirtyRevision += 1;
+    postMessage("documentDirty", { revision: documentDirtyRevision });
   }
 
   function clearDirty() {
@@ -743,7 +796,9 @@
 
   function markSavedFromBase64(base64) {
     directOriginalSource = decodeBase64(base64);
+    directSaveRevision += 1;
     directDocumentModified = false;
+    directDirtyStylesheetKeys.clear();
     clearDirty();
   }
 
@@ -751,8 +806,12 @@
     if (editorMode === "html") {
       return JSON.stringify({
         mode: "html",
-        html: exportDirectHTML(),
+        html: exportDirectHTML({ session: true }),
+        dirtyStylesheetKeys: [...directDirtyStylesheetKeys],
+        originalSource: directOriginalSource,
+        saveRevision: directSaveRevision,
         baseHref: directBaseHref,
+        integrityToken: directIntegrityToken,
         documentModified: directDocumentModified
       });
     }
@@ -766,15 +825,30 @@
     const parsed = JSON.parse(snapshot);
 
     if (parsed.mode === "html") {
-      await loadDirectHTML(parsed.html, parsed.baseHref || directBaseHref, {
+      const restored = await loadDirectHTML(parsed.html, parsed.baseHref || directBaseHref, {
         resetView: false,
         preserveDirty: true,
         preserveBaseline: true,
         preserveHistory: true,
         preserveCanvasSize: true,
         preserveOriginalSource: true,
-        documentModified: Boolean(parsed.documentModified)
+        integrityToken: parsed.integrityToken || directIntegrityToken,
+        documentModified: Boolean(parsed.documentModified) || parsed.saveRevision !== directSaveRevision || parsed.originalSource !== directOriginalSource,
+        dirtyStylesheetKeys: parsed.dirtyStylesheetKeys || []
       });
+      if (!restored) {
+        suppressHistory = false;
+        resetHistoryCoalescing();
+        return false;
+      }
+      // Undo must restore the linked file even when the target snapshot was
+      // taken before that stylesheet received its first edit or was saved.
+      if (parsed.saveRevision !== directSaveRevision) {
+        for (const node of directFrame.contentDocument.querySelectorAll("style[data-chiselo-linked-stylesheet-file]")) {
+          if (!isWritableDirectMirror(node)) continue;
+          directDirtyStylesheetKeys.add(`link:${node.getAttribute("data-chiselo-linked-stylesheet-file")}`);
+        }
+      }
     } else {
       deck = parsed.deck || parsed;
       editorMode = "deck";
@@ -793,6 +867,7 @@
       postMessage("documentClean");
     }
     postHistoryChanged();
+    return true;
   }
 
   function undo() {
@@ -924,8 +999,7 @@
   }
 
   function directCanvas() {
-    const measured = measureDirectCanvas();
-    if (!directCanvasSize) directCanvasSize = measured;
+    if (!directCanvasSize) directCanvasSize = measureDirectCanvas();
     return directCanvasSize;
   }
 
@@ -2563,7 +2637,7 @@
       sourceSiblingItems,
       sourceChildItems,
       ...editSafety,
-      editability: imageReference ? "reference" : directGeometryLockedNode(node) ? "table-structure" : null,
+      editability: imageReference ? "reference" : directGeometryLockedNode(node) ? "table-structure" : directNeedsTransformableDisplay(node) ? "inline-flow" : null,
       captureNote: imageReference
         ? imageReferenceSource
           ? `这是 HTML 里的图片引用或占位（${imageReferenceSource}），不是可替换的 <img> 节点。需要替换图片时，请改源码或插入真实图片节点。`
@@ -2662,16 +2736,23 @@
 
   async function openHTMLFromBase64(base64, baseHref = "", options = {}) {
     const html = decodeBase64(base64);
-    await loadDirectHTML(html, baseHref, options);
+    return await loadDirectHTML(html, baseHref, options);
   }
 
   async function loadDirectHTML(html, baseHref = "", options = {}) {
+    const loadRevision = ++directLoadRevision;
+    cancelDirectFrameWrite?.();
+    cancelDirectFrameWrite = null;
+    if (typeof options.sessionID === "string" && options.sessionID) bridgeSessionID = options.sessionID;
     const normalized = normalizeDirectHTMLSource(html);
     cancelDirectDeferredWork();
     stopGestureListeners();
     activeGesture = null;
     editorMode = "html";
     directRuntimeMode = options.runtimeMode === "live" ? "live" : (options.runtimeMode === "safe" ? "safe" : directRuntimeMode);
+    directIntegrityToken = typeof options.integrityToken === "string" && options.integrityToken.length > 0
+      ? options.integrityToken
+      : (options.preserveOriginalSource && directIntegrityToken ? directIntegrityToken : window.ChiseloRuntimeSafety.createToken());
     if (Object.prototype.hasOwnProperty.call(options, "previewWidth")) {
       directPreviewWidth = options.previewWidth !== null && options.previewWidth !== undefined && Number.isFinite(Number(options.previewWidth))
         ? clampNumber(Math.round(Number(options.previewWidth)), 320, 2560)
@@ -2683,7 +2764,11 @@
         : html;
     }
     directDocumentModified = options.documentModified === true;
-    if (options.resetView !== false) resetZoom();
+    if (options.resetView !== false) {
+      resetZoom();
+      fitScale = 1;
+      scale = 1;
+    }
     directHadDoctype = normalized.hadDoctype;
     directBaseHref = baseHref || directBaseHref || "";
     const previousDirectCanvasSize = directCanvasSize;
@@ -2691,6 +2776,11 @@
     lastHTMLTreeSignature = "";
     lastHTMLDiagnosticsSignature = "";
     directStylesheetWritebackCount = 0;
+    directDirtyStylesheetKeys = new Set([...(options.dirtyStylesheetKeys || []), ...(
+      (Array.isArray(options.dirtyStylesheetFileURLs) ? options.dirtyStylesheetFileURLs : [])
+        .map((fileURL) => `link:${String(fileURL || "").trim()}`)
+        .filter((key) => key !== "link:")
+    )]);
     directMutationRefreshPending = false;
     directTreeRefreshPending = false;
     activeDirectTextEditNode = null;
@@ -2701,6 +2791,7 @@
     }
     resetHistoryCoalescing();
     if (!options.preserveHistory) {
+      directSaveRevision = 0;
       historyPast = [];
       historyFuture = [];
       postHistoryChanged();
@@ -2724,17 +2815,29 @@
     surface.innerHTML = "";
     surface.appendChild(directFrame);
 
-    const runtimeHTML = directRuntimeMode === "safe" ? window.ChiseloRuntimeSafety.prepareHTML(normalized.html) : normalized.html;
-    await writeDirectFrameHTML(directFrame, withBaseElement(runtimeHTML, directBaseHref));
+    const runtimeHTML = directRuntimeMode === "safe" ? window.ChiseloRuntimeSafety.prepareHTML(normalized.html, directIntegrityToken) : normalized.html;
+    await writeDirectFrameHTML(directFrame, withBaseElement(runtimeHTML, directBaseHref), (cancellation) => {
+      cancelDirectFrameWrite = cancellation;
+    });
+    if (loadRevision !== directLoadRevision) return false;
+    window.ChiseloCSSWriteback.register(directFrame.contentDocument, directIntegrityToken);
     setupDirectDocument();
-    applyDirectPseudoPreviewState();
     renderDirectHTML({ preserveScale: options.resetView === false });
-    if (!options.preserveBaseline) {
-      scheduleDirectVisualBaselineCapture();
-    }
     scheduleHTMLTreeChanged({ includeDiagnostics: false, delay: 40 });
     scheduleHTMLDiagnosticsChanged({ delay: 80, idleTimeout: 1200 });
     postSelectionChanged();
+    if (options.historySnapshotBase64) {
+      try {
+        const snapshot = JSON.parse(decodeBase64(options.historySnapshotBase64));
+        restoreHistorySnapshot(snapshot);
+      } catch {
+        // Stale history must never prevent the document from loading.
+      }
+    }
+    if (!options.preserveBaseline && !directVisualBaseline) {
+      scheduleDirectVisualBaselineCapture();
+    }
+    return true;
   }
 
   function scheduleDirectVisualBaselineCapture(delay = 250) {
@@ -3029,7 +3132,7 @@
       .filter((node) => node.nodeType === Node.TEXT_NODE && node.textContent.trim().length > 0);
     if (extraText.length) return { ok: false, reason: "顶层对象外不能包含额外文本。" };
     const element = elements[0];
-    if (element.matches?.("html,head,body,script,style,link,meta,title")) {
+    if (element.matches?.("html,head,body,script,style,link,meta,title,iframe,frame,frameset")) {
       return { ok: false, reason: "当前安全编辑只支持替换页面正文对象。" };
     }
     return { ok: true, element };
@@ -3043,21 +3146,24 @@
       return { ok: false, reason: "请先选中一个 HTML 对象。", warnings };
     }
 
-    const forbiddenSelector = "script,style,link,meta,base,title,object,embed";
+    const forbiddenSelector = "script,style,link,meta,base,title,object,embed,applet,iframe,frame,frameset";
     if (replacement.matches?.(forbiddenSelector) || replacement.querySelector?.(forbiddenSelector)) {
-      errors.push("源码片段包含脚本、样式表或嵌入对象，已阻止应用。");
+      errors.push("源码片段包含脚本、样式表、嵌入对象或子页面，已阻止应用。");
     }
 
     const nodes = [replacement, ...(replacement.querySelectorAll?.("*") || [])];
     for (const node of nodes) {
       for (const attribute of [...node.attributes || []]) {
         const name = attribute.name.toLowerCase();
-        const value = String(attribute.value || "").trim().toLowerCase();
         if (name.startsWith("on")) {
           errors.push("源码片段包含事件处理属性，已阻止应用。");
         }
-        if (["href", "src", "xlink:href", "formaction"].includes(name) && value.startsWith("javascript:")) {
-          errors.push("源码片段包含 javascript: 链接，已阻止应用。");
+        if (name === "srcdoc") {
+          errors.push("源码片段不能包含 srcdoc 子页面。");
+        }
+        if (["href", "src", "xlink:href", "action", "formaction", "data"].includes(name)
+            && window.ChiseloRuntimeSafety.isUnsafeURL(attribute.value)) {
+          errors.push("源码片段包含不安全 URL，已阻止应用。");
         }
       }
     }
@@ -3147,8 +3253,8 @@
     if (!cssValidation.ok) return cssValidation;
 
     const linkHref = String(attributes.linkHref ?? "");
-    if (/^\s*javascript:/i.test(linkHref)) {
-      return { ok: false, reason: "链接地址不能使用 javascript:。" };
+    if (window.ChiseloRuntimeSafety.isUnsafeURL(linkHref)) {
+      return { ok: false, reason: "链接地址包含不安全协议。" };
     }
 
     const linkTarget = String(attributes.linkTarget ?? "").trim();
@@ -3170,8 +3276,8 @@
       }
 
       if (link) {
-        if (linkHref.trim()) link.setAttribute("href", linkHref.trim());
-        else link.removeAttribute("href");
+        if (linkHref.trim()) window.ChiseloRuntimeSafety.setURLAttribute(link, "href", linkHref.trim());
+        else window.ChiseloRuntimeSafety.removeURLAttribute(link, "href");
 
         if (linkTarget) link.setAttribute("target", linkTarget);
         else link.removeAttribute("target");
@@ -3228,6 +3334,7 @@
 
     pushHistory({ label: "编辑 CSS 规则" });
     match.rule.style.cssText = parsed.style.cssText || "";
+    markDirectStylesheetDirty(match.sheetInfo);
     directStylesheetWritebackCount += 1;
     clearDirectSelectionPayloadCache();
     updateSelectionBox();
@@ -3309,21 +3416,43 @@
     });
   }
 
-  function writeDirectFrameHTML(frame, html) {
+  function writeDirectFrameHTML(frame, html, registerCancellation = null) {
     return new Promise((resolve) => {
       let settled = false;
       let objectURL = "";
+      let fallbackTimer = null;
+      let resolveTimer = null;
+      let revokeTimer = null;
+      const clearTimers = () => {
+        clearTimeout(fallbackTimer);
+        clearTimeout(resolveTimer);
+        clearTimeout(revokeTimer);
+      };
+      const clearCancellation = () => {
+        if (cancelDirectFrameWrite === cancel) cancelDirectFrameWrite = null;
+      };
       const finish = () => {
         if (settled) return;
         settled = true;
-        if (objectURL) {
-          setTimeout(() => URL.revokeObjectURL(objectURL), 1200);
-        }
-        setTimeout(resolve, 220);
+        clearTimers();
+        frame.removeEventListener("load", finish);
+        clearCancellation();
+        if (objectURL) revokeTimer = setTimeout(() => URL.revokeObjectURL(objectURL), 1200);
+        resolveTimer = setTimeout(resolve, 220);
       };
+      function cancel() {
+        if (settled) return;
+        settled = true;
+        clearTimers();
+        frame.removeEventListener("load", finish);
+        clearCancellation();
+        if (objectURL) URL.revokeObjectURL(objectURL);
+        resolve();
+      }
+      registerCancellation?.(cancel);
 
       frame.addEventListener("load", finish, { once: true });
-      setTimeout(finish, 1400);
+      fallbackTimer = setTimeout(finish, 1400);
 
       try {
         objectURL = URL.createObjectURL(new Blob([html], { type: "text/html;charset=utf-8" }));
@@ -3360,20 +3489,6 @@
         line-height: var(--chiselo-edit-line-height) !important;
         letter-spacing: var(--chiselo-edit-letter-spacing) !important;
         color: var(--chiselo-edit-color) !important;
-      }
-      strong[contenteditable="true"],
-      em[contenteditable="true"],
-      b[contenteditable="true"],
-      i[contenteditable="true"],
-      u[contenteditable="true"],
-      small[contenteditable="true"],
-      code[contenteditable="true"],
-      mark[contenteditable="true"],
-      time[contenteditable="true"],
-      sub[contenteditable="true"],
-      sup[contenteditable="true"] {
-        display: inline-block !important;
-        min-width: 1ch !important;
       }
     `;
     doc.head?.appendChild(style);
@@ -3490,7 +3605,11 @@
         sawRelevantMutations = true;
         if (mutation.type === "childList") {
           const changedNodes = [...mutation.addedNodes, ...mutation.removedNodes];
-          if (changedNodes.some((node) => node.nodeType === Node.ELEMENT_NODE)) {
+          const inTextEdit = activeDirectTextEditNode?.contains(mutation.target);
+          const protectedFrame = mutation.target?.nodeType === Node.ELEMENT_NODE
+            ? mutation.target.closest("[data-chiselo-local-frame-locked]") : mutation.target?.parentElement?.closest("[data-chiselo-local-frame-locked]");
+          if (!inTextEdit && !protectedFrame && activeGesture?.mode !== "html"
+            && changedNodes.some((node) => node.nodeType === Node.ELEMENT_NODE)) {
             sawStructuralCanvasMutation = true;
           }
         }
@@ -4875,40 +4994,54 @@
 
   function lockDirectLocalEditFrame(node, options = {}) {
     if (!node || node.matches?.("html,body") || directGeometryLockedNode(node)) return false;
-    if (node.dataset.chiseloLocalFrameLocked === "true") return true;
-
     const win = node.ownerDocument.defaultView;
     const computed = win.getComputedStyle(node);
-    const rect = node.getBoundingClientRect();
-    // Keep sub-pixel layout coordinates intact while locking the local frame;
-    // integer offsetWidth/offsetHeight introduce visible drift on fractional
-    // grid and flex layouts.
-    const width = rect.width || node.offsetWidth;
-    const height = rect.height || node.offsetHeight;
+    // Inline text can have several line fragments. Keep those fragments native
+    // and protect the surrounding paragraph instead of creating an atomic box.
+    if (directNeedsTransformableDisplay(node) || computed.display === "contents") {
+      return lockDirectLocalEditFrame(node.parentElement, { clipOverflow: options.clipOverflow });
+    }
+    if (node.dataset.chiseloLocalFrameLocked === "true") return true;
+    const px = name => parseFloat(computed[name]) || 0;
+    const borderBox = computed.boxSizing === "border-box";
+    // Computed dimensions are in layout pixels; a transformed bounding rect
+    // would apply its scale a second time when written back as width/height.
+    const width = parseFloat(computed.width) + (borderBox ? 0 : px("paddingLeft") + px("paddingRight") + px("borderLeftWidth") + px("borderRightWidth"));
+    const height = parseFloat(computed.height) + (borderBox ? 0 : px("paddingTop") + px("paddingBottom") + px("borderTopWidth") + px("borderBottomWidth"));
     if (!(width > 0 && height > 0)) return false;
+
+    const parent = node.parentElement;
+    const parentStyle = parent && win.getComputedStyle(parent);
+    const gridItem = parentStyle?.display.includes("grid");
+    const flexItem = parentStyle?.display.includes("flex");
+    if (gridItem) {
+      // Auto tracks otherwise redistribute when one item's intrinsic width
+      // changes. Preserve the used tracks, without adding/removing grid items.
+      const columns = parentStyle.gridTemplateColumns, rows = parentStyle.gridTemplateRows;
+      if (columns !== "none" && !columns.includes("subgrid")) parent.style.gridTemplateColumns = columns;
+      if (rows !== "none" && !rows.includes("subgrid")) parent.style.gridTemplateRows = rows;
+    }
 
     const styleTarget = options.styleTarget || directLocalFrameStyleTarget(node);
     const targetStyle = styleTarget?.style || node.style;
-    if (styleTarget?.style) directStylesheetWritebackCount += 1;
+    if (styleTarget?.style) {
+      markDirectStylesheetDirty(styleTarget.sheetInfo);
+      directStylesheetWritebackCount += 1;
+    }
     node.dataset.chiseloLocalFrameLocked = "true";
     targetStyle.boxSizing = "border-box";
-    const fixesWidth = computed.display === "inline"
-      || computed.display === "inline-block"
-      || computed.position === "absolute"
-      || computed.position === "fixed"
-      || Boolean(targetStyle.width);
-    if (computed.display === "inline") targetStyle.display = "inline-block";
     const precisePixel = (value) => `${Math.round(value * 1000) / 1000}px`;
-    if (!fixesWidth) {
-      targetStyle.minWidth = "0";
-      targetStyle.maxWidth = "none";
-    }
     targetStyle.width = precisePixel(width);
     targetStyle.height = precisePixel(height);
-    // Keep the local frame isolated so flow siblings never move. Overflow is
-    // marked for the diagnostics panel instead of being silently ignored.
+    if (flexItem || gridItem) {
+      targetStyle.minWidth = targetStyle.maxWidth = precisePixel(width);
+      targetStyle.minHeight = targetStyle.maxHeight = precisePixel(height);
+    }
+    // Keep the border box stable and report content that no longer fits.
     if (options.clipOverflow !== false && computed.overflow === "visible") {
-      targetStyle.overflow = "hidden";
+      // Unlike hidden, clip does not establish a new formatting context and
+      // therefore does not change existing margin collapse or float wrapping.
+      targetStyle.overflow = "clip";
       node.setAttribute("data-chiselo-edit-overflow-warning", "true");
     }
     return true;
@@ -5186,9 +5319,6 @@
     const nodes = directSelectionNodes();
     const startRect = nodes.length > 1 ? directNodesBounds(nodes) : directNodeRect(directSelectedNode);
     const gestureContext = buildDirectGestureContext(nodes);
-    for (const context of gestureContext.rectContexts.values()) {
-      context.forceTransformScaleSize = true;
-    }
     const selectionPayloadBase = directSelectionPayloadBase(nodes, startRect);
 
     activeGesture = {
@@ -5295,13 +5425,18 @@
   }
 
   function directNodeRect(node) {
+    const rect = directPreciseNodeRect(node);
+    return { x: Math.round(rect.x), y: Math.round(rect.y), w: Math.round(rect.w), h: Math.round(rect.h), rotation: 0 };
+  }
+
+  function directPreciseNodeRect(node) {
     const win = node.ownerDocument.defaultView;
     const rect = node.getBoundingClientRect();
     return {
-      x: Math.round(rect.left + win.scrollX),
-      y: Math.round(rect.top + win.scrollY),
-      w: Math.round(rect.width),
-      h: Math.round(rect.height),
+      x: rect.left + win.scrollX,
+      y: rect.top + win.scrollY,
+      w: rect.width,
+      h: rect.height,
       rotation: 0
     };
   }
@@ -5392,7 +5527,7 @@
     const selectedAncestor = directSelectedAncestor(node, activeSet);
 
     if (options.prepareTransform !== false && directLayoutMode === "transform" && !node.dataset.chiseloBaseTransform) {
-      node.dataset.chiseloBaseTransform = node.style.transform || "none";
+      node.dataset.chiseloBaseTransform = node.ownerDocument.defaultView.getComputedStyle(node).transform || "none";
       node.dataset.chiseloTranslateX = "0";
       node.dataset.chiseloTranslateY = "0";
       node.dataset.chiseloScaleX = "1";
@@ -5401,11 +5536,12 @@
 
     return {
       startRect,
+      visualRect: directPreciseNodeRect(node),
       anchor,
       anchorRect: anchor ? directNodeRect(anchor) : { x: 0, y: 0 },
       canUseAnchorCache: !anchor || !activeSet.has(anchor),
       canUseTransformCache: !selectedAncestor,
-      baseTransform: node.dataset.chiseloBaseTransform || node.style.transform || "none",
+      baseTransform: node.dataset.chiseloBaseTransform || node.ownerDocument.defaultView.getComputedStyle(node).transform || "none",
       translateX: Number(node.dataset.chiseloTranslateX || 0),
       translateY: Number(node.dataset.chiseloTranslateY || 0),
       scaleX: Number(node.dataset.chiseloScaleX || 1),
@@ -5476,7 +5612,7 @@
 
   function applyDirectRect(node, rect, context = null) {
     if (!directNodeAllowsGeometry(node)) return;
-    if (directLayoutMode === "transform") {
+    if (directLayoutMode === "transform" || directShouldPreserveFlowSize(node)) {
       applyDirectTransformRect(node, rect, context);
       return;
     }
@@ -5516,7 +5652,7 @@
 
   function applyDirectTransformRect(node, rect, context = null) {
     if (!node.dataset.chiseloBaseTransform) {
-      node.dataset.chiseloBaseTransform = node.style.transform || "none";
+      node.dataset.chiseloBaseTransform = node.ownerDocument.defaultView.getComputedStyle(node).transform || "none";
       node.dataset.chiseloTranslateX = "0";
       node.dataset.chiseloTranslateY = "0";
       node.dataset.chiseloScaleX = "1";
@@ -5524,19 +5660,18 @@
     }
 
     const useCache = context?.canUseTransformCache && context.startRect;
-    const currentRect = useCache ? null : directNodeRect(node);
-    const tx = useCache
+    const currentRect = useCache ? null : directPreciseNodeRect(node);
+    let tx = useCache
       ? context.translateX + (rect.x - context.startRect.x)
       : Number(node.dataset.chiseloTranslateX || 0) + (rect.x - currentRect.x);
-    const ty = useCache
+    let ty = useCache
       ? context.translateY + (rect.y - context.startRect.y)
       : Number(node.dataset.chiseloTranslateY || 0) + (rect.y - currentRect.y);
     const baseTransform = useCache ? context.baseTransform : node.dataset.chiseloBaseTransform;
     const base = baseTransform === "none" ? "" : baseTransform;
-    const baselineRect = useCache ? context.startRect : currentRect;
+    const baselineRect = useCache ? context.visualRect : currentRect;
     const sizeChanged = Math.abs(rect.w - baselineRect.w) > 1 || Math.abs(rect.h - baselineRect.h) > 1;
-    const shouldScaleSize = sizeChanged && (context?.forceTransformScaleSize || directShouldPreserveFlowSize(node));
-    const canWriteSize = sizeChanged && !shouldScaleSize;
+    const shouldScaleSize = sizeChanged;
     const scaleX = shouldScaleSize && baselineRect.w
       ? (useCache ? context.scaleX : Number(node.dataset.chiseloScaleX || 1)) * (rect.w / baselineRect.w)
       : Number(node.dataset.chiseloScaleX || context?.scaleX || 1);
@@ -5544,29 +5679,43 @@
       ? (useCache ? context.scaleY : Number(node.dataset.chiseloScaleY || 1)) * (rect.h / baselineRect.h)
       : Number(node.dataset.chiseloScaleY || context?.scaleY || 1);
 
-    node.dataset.chiseloTranslateX = String(Math.round(tx));
-    node.dataset.chiseloTranslateY = String(Math.round(ty));
     node.dataset.chiseloScaleX = String(clampNumber(scaleX, 0.05, 20));
     node.dataset.chiseloScaleY = String(clampNumber(scaleY, 0.05, 20));
-    node.style.boxSizing = "border-box";
-    if (directNeedsTransformableDisplay(node)) {
-      node.style.display = "inline-block";
-    }
-    if (canWriteSize) {
-      node.style.width = `${Math.max(MIN_SIZE, Math.round(rect.w))}px`;
-      node.style.height = `${Math.max(MIN_SIZE, Math.round(rect.h))}px`;
-    }
     const scalePart = Math.abs(scaleX - 1) > 0.001 || Math.abs(scaleY - 1) > 0.001
       ? ` scale(${formatTransformNumber(scaleX)}, ${formatTransformNumber(scaleY)})`
       : "";
-    if (scalePart) node.style.transformOrigin = "top left";
-    node.style.transform = `${base} translate(${Math.round(tx)}px, ${Math.round(ty)}px)${scalePart}`.trim();
+    const writeTransform = () => {
+      node.style.transform = `translate(${Math.round(tx * 1000) / 1000}px, ${Math.round(ty * 1000) / 1000}px) ${base}${scalePart}`.trim();
+    };
+    writeTransform();
+    // Keep the author's transform origin and compensate for it in visual
+    // coordinates. Prefixing translate also preserves stylesheet transforms.
+    const actual = node.getBoundingClientRect();
+    const win = node.ownerDocument.defaultView;
+    const correction = directTranslationInParent(node, rect.x - actual.left - win.scrollX, rect.y - actual.top - win.scrollY);
+    tx += correction.x;
+    ty += correction.y;
+    writeTransform();
+    node.dataset.chiseloTranslateX = String(tx);
+    node.dataset.chiseloTranslateY = String(ty);
+  }
+
+  function directTranslationInParent(node, dx, dy) {
+    const win = node.ownerDocument.defaultView;
+    let matrix = new win.DOMMatrix();
+    for (let parent = node.parentElement; parent; parent = parent.parentElement) {
+      const transform = win.getComputedStyle(parent).transform;
+      if (transform && transform !== "none") matrix = new win.DOMMatrix(transform).multiply(matrix);
+    }
+    const determinant = matrix.a * matrix.d - matrix.b * matrix.c;
+    if (!Number.isFinite(determinant) || Math.abs(determinant) < 0.00001) return { x: 0, y: 0 };
+    return { x: (matrix.d * dx - matrix.c * dy) / determinant, y: (matrix.a * dy - matrix.b * dx) / determinant };
   }
 
   function directNeedsTransformableDisplay(node) {
     if (!node || node.nodeType !== Node.ELEMENT_NODE) return false;
     const display = node.ownerDocument.defaultView.getComputedStyle(node).display;
-    return display === "inline";
+    return display === "inline" && !node.matches("img,svg,video,canvas,iframe,input,textarea,select,object,embed");
   }
 
   function directShouldPreserveFlowSize(node) {
@@ -5585,7 +5734,7 @@
 
   function directNodeAllowsGeometry(node) {
     return Boolean(node?.isConnected) && !isDirectRootNode(node)
-      && !isDirectNonEditableElement(node) && !directGeometryLockedNode(node);
+      && !isDirectNonEditableElement(node) && !directGeometryLockedNode(node) && !directNeedsTransformableDisplay(node);
   }
 
   function directSelectionAllowsGeometry(nodes = directSelectionNodes()) {
@@ -5594,6 +5743,7 @@
   }
 
   function directGeometryLockReason(node) {
+    if (directNeedsTransformableDisplay(node)) return "行内文字保留原生断行；可改字和样式。移动或缩放请选中外层段落，避免把词句变成不可断行的方块。";
     if (!directGeometryLockedNode(node)) return null;
     return "这是表格内部对象。可改字、改样式或使用表格行列/单元格操作；移动位置请选中整张表，避免单元格文字被表格布局裁切。";
   }
@@ -5603,6 +5753,15 @@
 
     const targetId = ensureDirectId(node);
     const imageReference = Boolean(options.imageReference);
+    if (directNeedsTransformableDisplay(node)) {
+      return {
+        editSafetyLevel: "locked", editSafetyTitle: "行内文字",
+        editSafetyDetail: directGeometryLockReason(node),
+        editSafetyOperations: ["改字", "改样式", "选择父级"],
+        editSafetyTargetId: targetId,
+        editSafetyContainerId: node.parentElement && !isDirectRootNode(node.parentElement) ? ensureDirectId(node.parentElement) : null
+      };
+    }
     if (imageReference) {
       return {
         editSafetyLevel: "caution",
@@ -5623,6 +5782,17 @@
         editSafetyOperations: ["改字", "改样式", "单元格样式", "选择整表移动"],
         editSafetyTargetId: targetId,
         editSafetyContainerId: table ? ensureDirectId(table) : null
+      };
+    }
+
+    if (node.dataset.chiseloLocalFrameLocked === "true") {
+      const overflowing = hasTextOverflow(node);
+      return {
+        editSafetyLevel: overflowing ? "danger" : "caution",
+        editSafetyTitle: overflowing ? "文字超出固定外框" : "外框已固定",
+        editSafetyDetail: "改字和样式保持当前外框；超出内容会裁切并进入预检。请缩短文字或调整字号；网格子项的轨道也会固定在当前尺寸。",
+        editSafetyOperations: ["改字", "调整字号", "预检复核"],
+        editSafetyTargetId: targetId, editSafetyContainerId: null
       };
     }
 
@@ -5672,7 +5842,7 @@
     return {
       editSafetyLevel: "free",
       editSafetyTitle: "可自由精修",
-      editSafetyDetail: "可拖拽、缩放、改字和改样式；改动只作用于当前选中对象。",
+      editSafetyDetail: "拖拽和缩放保留原有占位；改字、字号和边框会保护外框。主动修改间距、显示方式或父级布局仍可能改变文档流。",
       editSafetyOperations: ["拖拽", "缩放", "改字", "改样式"],
       editSafetyTargetId: targetId,
       editSafetyContainerId: null
@@ -5694,7 +5864,7 @@
       return {
         editSafetyLevel: "caution",
         editSafetyTitle: "布局托管对象",
-        editSafetyDetail: `父级使用 ${layoutLabel} 布局；拖拽会把当前对象改成独立几何，改后请检查同组对象和响应式宽度。`,
+        editSafetyDetail: `父级使用 ${layoutLabel} 布局；拖拽和缩放保留原有占位。改字或样式会保护当前外框，网格轨道会固定为当前尺寸；请复核溢出和其他预览宽度。`,
         editSafetyOperations: ["改字", "改样式", "选父容器", "多宽度复核"],
         editSafetyTargetId: targetId,
         editSafetyContainerId: parent ? ensureDirectId(parent) : null
@@ -5975,6 +6145,7 @@
     if (nextElement.style) {
       withSuppressedDirectMutationRefresh(() => {
         for (const node of nodes) {
+          if (directEditCanAffectLocalFrame(node, nextElement)) lockDirectLocalEditFrame(node);
           applyDirectStyle(node, nextElement.style);
         }
       });
@@ -6009,7 +6180,10 @@
   function applyDirectStyle(node, style, preferredStyleTarget = null) {
     const styleTarget = preferredStyleTarget || directStylesheetWriteTarget(node, style);
     const targetStyle = styleTarget?.style || node.style;
-    if (styleTarget?.style) directStylesheetWritebackCount += 1;
+    if (styleTarget?.style) {
+      markDirectStylesheetDirty(styleTarget.sheetInfo);
+      directStylesheetWritebackCount += 1;
+    }
 
     if (style.fontFamily) targetStyle.fontFamily = style.fontFamily;
     if (Number.isFinite(style.fontSize)) targetStyle.fontSize = `${style.fontSize}px`;
@@ -6033,7 +6207,10 @@
       const image = node.matches?.("img") ? node : node.querySelector?.("img");
       if (image) {
         const imageTarget = directStylesheetWriteTarget(image, { objectFit: style.objectFit });
-        if (imageTarget?.style) directStylesheetWritebackCount += 1;
+        if (imageTarget?.style) {
+          markDirectStylesheetDirty(imageTarget.sheetInfo);
+          directStylesheetWritebackCount += 1;
+        }
         (imageTarget?.style || image.style).objectFit = objectFitValue(style.objectFit, "cover");
       }
     }
@@ -6212,7 +6389,7 @@
       });
     }
 
-    return matches.length === 1 ? matches[0] : null;
+    return matches.length === 1 && window.ChiseloCSSWriteback.canWrite(matches[0].rule) ? matches[0] : null;
   }
 
   function isSafeDirectStylesheetSelector(selector) {
@@ -6244,7 +6421,7 @@
     const output = [];
     let inlineStyleIndex = 0;
     for (const sheet of doc.styleSheets || []) {
-      const sheetInfo = directEditableStylesheetInfo(sheet, doc, inlineStyleIndex);
+      const sheetInfo = directEditableStylesheetInfo(sheet, inlineStyleIndex);
       if (!sheetInfo) continue;
       if (sheetInfo.ownerKind === "inline-style") inlineStyleIndex += 1;
       collectDirectStyleRules(sheet, output, sheetInfo);
@@ -6252,13 +6429,26 @@
     return output;
   }
 
-  function directEditableStylesheetInfo(sheet, doc, inlineStyleIndex = 0) {
+  function isTrustedDirectMirror(node) {
+    return Boolean(
+      directIntegrityToken
+      && node?.hasAttribute?.("data-chiselo-linked-stylesheet-file")
+      && node.getAttribute("data-chiselo-integrity") === directIntegrityToken
+    );
+  }
+
+  function isWritableDirectMirror(node) {
+    return isTrustedDirectMirror(node) && node.getAttribute("data-chiselo-css-writeback") === "true";
+  }
+
+  function directEditableStylesheetInfo(sheet, inlineStyleIndex = 0) {
     const ownerNode = sheet?.ownerNode;
-    const tagName = ownerNode.tagName?.toLowerCase?.() || "";
+    const tagName = ownerNode?.tagName?.toLowerCase?.() || "";
     if (ownerNode?.hasAttribute?.("data-chiselo-style")) return null;
     if (ownerNode && tagName === "style") {
       const mirroredFileURL = String(ownerNode.getAttribute("data-chiselo-linked-stylesheet-file") || "").trim();
-      if (mirroredFileURL) {
+      if (mirroredFileURL && isTrustedDirectMirror(ownerNode)) {
+        if (!isWritableDirectMirror(ownerNode)) return null;
         const href = String(ownerNode.getAttribute("data-chiselo-linked-stylesheet") || "").trim();
         return {
           key: `link:${mirroredFileURL}`,
@@ -6276,26 +6466,12 @@
         label: `<style #${inlineStyleIndex + 1}>`
       };
     }
-    const href = String(ownerNode?.getAttribute?.("href") || sheet?.href || "").trim();
-    const fileURL = resolvedDirectLocalStylesheetURL(href, doc);
-    if (!fileURL) return null;
-    return {
-      key: `link:${fileURL}`,
-      ownerKind: "linked-local",
-      href,
-      fileURL,
-      label: href || fileURL
-    };
+    return null;
   }
 
-  function resolvedDirectLocalStylesheetURL(href, doc) {
-    if (!href) return null;
-    try {
-      const url = new URL(href, directBaseHref || doc.baseURI);
-      if (url.protocol !== "file:") return null;
-      return url.toString();
-    } catch {
-      return null;
+  function markDirectStylesheetDirty(sheetInfo) {
+    if (sheetInfo?.key) {
+      directDirtyStylesheetKeys.add(sheetInfo.key);
     }
   }
 
@@ -6322,13 +6498,14 @@
     const seen = new Set();
     let inlineStyleIndex = 0;
     for (const sheet of doc.styleSheets || []) {
-      const sheetInfo = directEditableStylesheetInfo(sheet, doc, inlineStyleIndex);
+      const sheetInfo = directEditableStylesheetInfo(sheet, inlineStyleIndex);
       if (!sheetInfo) continue;
       if (sheetInfo.ownerKind === "inline-style") {
         inlineStyleIndex += 1;
         continue;
       }
-      const cssText = serializedDirectStylesheet(sheet).trim();
+      if (!directDirtyStylesheetKeys.has(sheetInfo.key)) continue;
+      const cssText = window.ChiseloCSSWriteback.sourceText(sheet);
       if (!cssText || !sheetInfo.fileURL || seen.has(sheetInfo.fileURL)) continue;
       seen.add(sheetInfo.fileURL);
       output.push({ sheetInfo, cssText });
@@ -6339,7 +6516,7 @@
   function applyDirectImageMetadata(node, nextElement) {
     const image = selectedImageNodeFor(node);
     if (!image) return;
-    if (typeof nextElement.imageSource === "string") image.setAttribute("src", nextElement.imageSource);
+    if (typeof nextElement.imageSource === "string") window.ChiseloRuntimeSafety.setURLAttribute(image, "src", nextElement.imageSource);
     if (typeof nextElement.imageAlt === "string") image.setAttribute("alt", nextElement.imageAlt);
   }
 
@@ -6438,6 +6615,23 @@
       return { ok: false, reason: "原父级位置已变化，无法安全恢复此删除对象。" };
     }
 
+    const shouldRestoreStylesheetRule = (kind === "文字" && visualChangeIsLocalFrameStabilityOnly(before, after))
+      || kind === "位置/尺寸"
+      || kind === "样式";
+    const hasBaselineStylesheetRule = Boolean(before?.stylesheetRule?.selector);
+    const stylesheetMatch = shouldRestoreStylesheetRule && hasBaselineStylesheetRule
+      ? uniqueDirectStylesheetRule(node)
+      : null;
+    if (shouldRestoreStylesheetRule && hasBaselineStylesheetRule && !stylesheetMatch) {
+      return { ok: false, reason: "样式表规则已变化或不再唯一命中当前对象，未自动回退。" };
+    }
+    const image = kind === "图片"
+      ? (node.matches?.("img") ? node : node.querySelector?.("img"))
+      : null;
+    if (kind === "图片" && !image) {
+      return { ok: false, reason: "当前对象不是可回退图片。" };
+    }
+
     pushHistory({ label: "回退视觉变更" });
 
     if (!before && after) {
@@ -6460,16 +6654,14 @@
         if (before.styleAttr !== after.styleAttr) {
           restoreDirectStyleAttribute(node, before.styleAttr || "");
         }
-        if (visualStylesheetRuleDiffers(before, after) && !restoreDirectStylesheetRule(node, before, after)) {
+        if (visualStylesheetRuleDiffers(before, after) && !restoreDirectStylesheetRule(stylesheetMatch, before)) {
           return { ok: false, reason: "局部尺寸保护对应的样式表规则已变化，未自动回退。" };
         }
         delete node.dataset.chiseloLocalFrameLocked;
       }
       selectDirectNode(node);
     } else if (kind === "图片") {
-      const image = node.matches?.("img") ? node : node.querySelector?.("img");
-      if (!image) return { ok: false, reason: "当前对象不是可回退图片。" };
-      image.setAttribute("src", before.imageSource || "");
+      window.ChiseloRuntimeSafety.setURLAttribute(image, "src", before.imageSource || "");
       selectDirectNode(image);
       settleDirectImageNode(image);
     } else if (kind === "位置/尺寸" || kind === "样式") {
@@ -6477,9 +6669,7 @@
         restoreDirectStyleAttribute(node, before.styleAttr || "");
       }
       if (visualStylesheetRuleDiffers(before, after)) {
-        if (!restoreDirectStylesheetRule(node, before, after)) {
-          return { ok: false, reason: "样式表规则已变化或不再唯一命中当前对象，未自动回退。" };
-        }
+        restoreDirectStylesheetRule(stylesheetMatch, before);
       }
       selectDirectNode(node);
     }
@@ -6513,16 +6703,12 @@
     );
   }
 
-  function restoreDirectStylesheetRule(node, before, after) {
-    const beforeRule = before?.stylesheetRule;
-    const afterRule = after?.stylesheetRule;
-    if (!beforeRule?.selector || !afterRule?.selector || beforeRule.selector !== afterRule.selector) {
+  function restoreDirectStylesheetRule(match, before) {
+    if (!match?.rule?.style || !before?.stylesheetRule?.selector || match.selector !== before.stylesheetRule.selector) {
       return false;
     }
-
-    const match = uniqueDirectStylesheetRule(node);
-    if (!match?.rule?.style || match.selector !== beforeRule.selector) return false;
-    match.rule.style.cssText = beforeRule.styleText || "";
+    match.rule.style.cssText = before.stylesheetRule.styleText || "";
+    markDirectStylesheetDirty(match.sheetInfo);
     directStylesheetWritebackCount += 1;
     return true;
   }
@@ -6593,7 +6779,7 @@
     if (!image) return null;
 
     pushHistory({ label: "替换图片" });
-    image.setAttribute("src", src);
+    window.ChiseloRuntimeSafety.setURLAttribute(image, "src", src);
     clearDirectSelectionPayloadCache();
     selectDirectNode(image);
     scheduleHTMLTreeChanged();
@@ -7148,6 +7334,9 @@
   }
 
   function loadDeck(nextDeck) {
+    directLoadRevision += 1;
+    cancelDirectFrameWrite?.();
+    cancelDirectFrameWrite = null;
     editorMode = "deck";
     resetZoom();
     if (directFrame) {
@@ -7179,9 +7368,11 @@
     postSelectionChanged();
   }
 
-  function loadDeckFromBase64(base64) {
+  function loadDeckFromBase64(base64, historySnapshotBase64 = null, sessionID = "") {
+    if (sessionID) bridgeSessionID = sessionID;
     const json = decodeBase64(base64);
     loadDeck(JSON.parse(json));
+    if (historySnapshotBase64) restoreHistorySnapshot(JSON.parse(decodeBase64(historySnapshotBase64)));
   }
 
   function newDeck() {
@@ -8127,6 +8318,13 @@
     return new TextDecoder().decode(bytes);
   }
 
+  function encodeBase64(value) {
+    const bytes = new TextEncoder().encode(String(value || ""));
+    let binary = "";
+    for (const byte of bytes) binary += String.fromCharCode(byte);
+    return btoa(binary);
+  }
+
   function exportHTML() {
     if (editorMode === "html") return exportDirectHTML();
 
@@ -8167,7 +8365,25 @@ ${htmlSlides}
 </html>`;
   }
 
-  function exportHTMLSavePayload() {
+  function exportHTMLForRendering() {
+    if (editorMode !== "html") return exportHTML();
+    if (activeDirectTextEditFinish) activeDirectTextEditFinish();
+    const html = exportDirectHTML();
+    const parsed = new DOMParser().parseFromString(html, "text/html");
+    for (const source of [...directFrame.contentDocument.querySelectorAll("style[data-chiselo-linked-stylesheet-file]")].filter(isTrustedDirectMirror)) {
+      const link = [...parsed.querySelectorAll('link[rel~="stylesheet"]')]
+        .find(node => node.getAttribute("href") === source.getAttribute("data-chiselo-linked-stylesheet"));
+      if (!link) continue;
+      const mirror = parsed.createElement("style");
+      mirror.textContent = serializedDirectStylesheet(source.sheet);
+      if (source.hasAttribute("media")) mirror.setAttribute("media", source.getAttribute("media"));
+      link.after(mirror);
+    }
+    return `${directHadDoctype ? "<!doctype html>\n" : ""}${parsed.documentElement.outerHTML}`;
+  }
+
+  function exportHTMLSavePayload(includeSession = false) {
+    if (activeDirectTextEditFinish) activeDirectTextEditFinish();
     if (editorMode !== "html") {
       return {
         html: exportHTML(),
@@ -8182,23 +8398,38 @@ ${htmlSlides}
         fileURL: entry.sheetInfo.fileURL,
         href: entry.sheetInfo.href || "",
         cssText: entry.cssText
-      })) : []
+      })) : [],
+      dirtyStylesheetFileURLs: [...directDirtyStylesheetKeys]
+        .filter((key) => key.startsWith("link:"))
+        .map((key) => key.slice(5)),
+      historySnapshotBase64: includeSession ? encodeBase64(JSON.stringify(getHistorySnapshot())) : null,
+      diagnosticsJSON: includeSession ? JSON.stringify(getImportDiagnostics()) : null
     };
   }
 
-  function exportDirectHTML() {
+  function exportDirectHTML(options = {}) {
     const doc = directFrame?.contentDocument;
     if (!doc) return "";
-    if (!directDocumentModified && directOriginalSource) return directOriginalSource;
+    if (!options.session && !directDocumentModified && directOriginalSource) return directOriginalSource;
 
     const cloneRoot = doc.documentElement.cloneNode(true);
     for (const node of cloneRoot.querySelectorAll("[data-chiselo-style], base[data-chiselo-base], style[data-chiselo-linked-stylesheet-file]")) {
+      if (options.session && isTrustedDirectMirror(node)) continue;
       node.remove();
     }
-    if (directStylesheetWritebackCount > 0) {
-      syncDirectStylesheetTextForExport(doc, cloneRoot);
-    }
+    // CSSOM edits do not update style.textContent, including after saving. Keep
+    // the live rule state in every subsequent DOM export and history snapshot.
+    syncDirectStylesheetTextForExport(doc, cloneRoot);
     for (const node of [cloneRoot, ...cloneRoot.querySelectorAll("*")]) {
+      if (options.session && isTrustedDirectMirror(node)) {
+        const source = [...doc.querySelectorAll("style[data-chiselo-linked-stylesheet-file]")]
+          .find((item) => item.getAttribute("data-chiselo-linked-stylesheet-file") === node.getAttribute("data-chiselo-linked-stylesheet-file"));
+        if (source?.sheet) {
+          node.textContent = serializedDirectStylesheet(source.sheet);
+          node.dataset.chiseloCssSource = encodeBase64(window.ChiseloCSSWriteback.sourceText(source.sheet));
+        }
+        continue;
+      }
       cleanDirectExportNode(node);
       stripChiseloAttributes(node);
     }
@@ -8206,26 +8437,39 @@ ${htmlSlides}
     return `${directHadDoctype ? "<!doctype html>\n" : ""}${cloneRoot.outerHTML}`;
   }
 
+  function escapeStyleRawText(css) {
+    return String(css || "").replace(/<\/style/gi, "<\\/style");
+  }
+
   function syncDirectStylesheetTextForExport(doc, cloneRoot) {
-    const sourceStyles = [...doc.querySelectorAll("style")].filter((node) => !node.hasAttribute("data-chiselo-style"));
-    const cloneStyles = [...cloneRoot.querySelectorAll("style")].filter((node) => !node.hasAttribute("data-chiselo-style"));
+    const isExportableInlineStyle = (node) => (
+      !node.hasAttribute("data-chiselo-style")
+      && !node.hasAttribute("data-chiselo-linked-stylesheet-file")
+    );
+    const sourceStyles = [...doc.querySelectorAll("style")].filter(isExportableInlineStyle);
+    const cloneStyles = [...cloneRoot.querySelectorAll("style")].filter(isExportableInlineStyle);
     sourceStyles.forEach((node, index) => {
-      const text = serializedDirectStylesheet(node.sheet);
-      if (!text || !cloneStyles[index]) return;
-      cloneStyles[index].textContent = `\n${text}\n`;
+      if (!node.sheet || !cloneStyles[index]) return;
+      let cssText = "";
+      try {
+        cssText = window.ChiseloCSSWriteback.sourceText(node.sheet);
+      } catch {
+        cssText = serializedDirectStylesheet(node.sheet);
+      }
+      cloneStyles[index].textContent = escapeStyleRawText(cssText);
     });
   }
 
   function serializedDirectStylesheet(sheet) {
     try {
-      return [...(sheet?.cssRules || [])].map((rule) => rule.cssText).join("\n");
+      return escapeStyleRawText([...(sheet?.cssRules || [])].map((rule) => rule.cssText).join("\n"));
     } catch {
       return "";
     }
   }
 
   function cleanDirectExportNode(node) {
-    window.ChiseloRuntimeSafety.restoreNode(node);
+    window.ChiseloRuntimeSafety.restoreNode(node, directIntegrityToken);
     restoreDirectExportAttribute(node, "contenteditable", "data-chiselo-edit-contenteditable");
     restoreDirectExportAttribute(node, "spellcheck", "data-chiselo-edit-spellcheck");
     for (const name of DIRECT_EDIT_STYLE_VARS) {
@@ -9909,6 +10153,7 @@ ${htmlSlides}
     command,
     exportHTML,
     exportHTMLSavePayload,
+    exportHTMLForRendering,
     getDeck: () => clone(deck),
     clearDirty,
     markSavedFromBase64,
@@ -9925,6 +10170,9 @@ ${htmlSlides}
     })),
     getVisualReviewSnapshotRect,
     getHistoryState: historyState,
+    getHistorySnapshot,
+    getHistorySnapshotBase64: () => encodeBase64(JSON.stringify(getHistorySnapshot())),
+    restoreHistorySnapshot,
     prepareVisualReviewSnapshot,
     revertVisualChange,
     scrollVisualReviewSnapshotTo,

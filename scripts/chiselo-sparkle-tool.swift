@@ -176,12 +176,6 @@ func writeAppcast(options: [String: String], account: String) throws {
     try signedAppcast.write(to: URL(fileURLWithPath: outputPath), options: .atomic)
 }
 
-func attributeValue(_ name: String, in element: XMLElement) -> String? {
-    element.attributes?.first { attribute in
-        attribute.name == name || attribute.localName == name || attribute.name?.hasSuffix(":\(name)") == true
-    }?.stringValue
-}
-
 func verifyAppcast(options: [String: String]) throws {
     let appcastPath = require(options, "appcast")
     let archivePath = require(options, "archive")
@@ -194,25 +188,32 @@ func verifyAppcast(options: [String: String]) throws {
         contentsOf: URL(fileURLWithPath: appcastPath),
         options: [.nodePreserveAll]
     )
-    guard let enclosure = try document.nodes(forXPath: "//enclosure").first as? XMLElement else {
-        throw ToolError(description: "appcast has no enclosure element")
+    let sparkleNamespace = "http://www.andymatuschak.org/xml-namespaces/sparkle"
+    let items = try document.nodes(forXPath: "/rss/channel/item")
+    guard items.count == 1, let item = items.first as? XMLElement,
+          item.elements(forName: "enclosure").count == 1,
+          let enclosure = item.elements(forName: "enclosure").first else {
+        throw ToolError(description: "release appcast must have exactly one item and enclosure")
+    }
+    // Sparkle prefers item-level versions. Check both representations so a valid
+    // archive cannot be published with stale discovery metadata.
+    for (name, expected) in [("version", expectedBundleVersion), ("shortVersionString", expectedShortVersion)] {
+        let elements = item.elements(forLocalName: name, uri: sparkleNamespace)
+        guard elements.count == 1, elements.first?.stringValue == expected,
+              enclosure.attribute(forLocalName: name, uri: sparkleNamespace)?.stringValue == expected else {
+            throw ToolError(description: "appcast \(name) does not match \(expected)")
+        }
     }
 
-    guard let signatureValue = attributeValue("edSignature", in: enclosure),
-          let signature = Data(base64Encoded: signatureValue) else {
+    guard let signatureValue = enclosure.attribute(forLocalName: "edSignature", uri: sparkleNamespace)?.stringValue,
+          let signature = Data(base64Encoded: signatureValue), signature.count == 64 else {
         throw ToolError(description: "appcast enclosure has no valid Sparkle Ed25519 signature")
     }
-    guard let declaredLengthValue = attributeValue("length", in: enclosure),
+    guard let declaredLengthValue = enclosure.attribute(forName: "length")?.stringValue,
           let declaredLength = Int(declaredLengthValue) else {
         throw ToolError(description: "appcast enclosure has no valid archive length")
     }
-    guard attributeValue("shortVersionString", in: enclosure) == expectedShortVersion else {
-        throw ToolError(description: "appcast short version does not match \(expectedShortVersion)")
-    }
-    guard attributeValue("version", in: enclosure) == expectedBundleVersion else {
-        throw ToolError(description: "appcast bundle version does not match \(expectedBundleVersion)")
-    }
-    guard attributeValue("url", in: enclosure) == expectedDownloadURL else {
+    guard enclosure.attribute(forName: "url")?.stringValue == expectedDownloadURL else {
         throw ToolError(description: "appcast download URL does not match \(expectedDownloadURL)")
     }
 

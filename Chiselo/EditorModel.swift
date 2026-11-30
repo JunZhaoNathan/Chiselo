@@ -24,6 +24,8 @@ final class EditorModel: ObservableObject {
         let url: URL?
         let runtimeMode: HTMLRuntimeMode
         let title: String
+        let mutationRevision: Int
+        let documentSessionToken: String
     }
 
     private enum DocumentOperationError: LocalizedError {
@@ -139,6 +141,10 @@ final class EditorModel: ObservableObject {
         var content: String
         var originalContent: String = ""
         var localStylesheets: [HTMLLocalStylesheetSavePayload] = []
+        var dirtyStylesheetFileURLs: [String] = []
+        var historySnapshotBase64: String?
+        var diagnostics: HTMLDiagnostics?
+        var visualSnapshots: HTMLVisualSnapshotPair = .empty
         var runtimeMode: HTMLRuntimeMode = .safe
         var needsSnapshot: Bool
         var hasUnsavedChanges: Bool = false
@@ -229,13 +235,19 @@ final class EditorModel: ObservableObject {
     private let safeFileHistory = SafeFileHistory()
     private var activeRenderExporter: HTMLRenderExporter?
     private var isSwitchingTabs = false
+    private var isCapturingTabSnapshot = false
     private let editorBackdropDefaultsKey = "Chiselo.EditorBackdrop"
     private let workspaceModeDefaultsKey = "Chiselo.WorkspaceMode"
     private var htmlVisualBaselineImage: NSImage?
     private var pendingHTMLVisualBaselineCapture = false
     private var tabSafetyInfo: [UUID: OpenTabSafetyInfo] = [:]
     private var sourceDraftValidationRequestID: Int = 0
+    private var stylesheetValidationRequestID: Int = 0
+    private var documentSessionToken: String?
+    private var documentMutationRevision: Int = 0
+    private var openRequestToken: UUID?
     private var activeDocumentOperationToken: UUID?
+    private var isDocumentRuntimeReady = false
 
     private let encoder: JSONEncoder = {
         let encoder = JSONEncoder()
@@ -710,8 +722,40 @@ final class EditorModel: ObservableObject {
         self.webView = webView
     }
 
+    #if DEBUG
+    func prepareDocumentOperationForTesting() {
+        documentSessionToken = UUID().uuidString
+        documentMutationRevision = 0
+        isDocumentRuntimeReady = true
+    }
+    #endif
+
+    private func beginDocumentSession() -> String {
+        let token = UUID().uuidString
+        documentSessionToken = token
+        documentMutationRevision = 0
+        isDocumentRuntimeReady = false
+        sourceDraftValidationRequestID += 1
+        stylesheetValidationRequestID += 1
+        return token
+    }
+
+    private func isCurrentDocumentSession(_ token: String) -> Bool {
+        documentSessionToken == token && activeTabID != nil
+    }
+
+    private func isCurrentDocumentSession(_ token: String?) -> Bool {
+        token.map(isCurrentDocumentSession) ?? false
+    }
+
     func handleBridgeMessage(_ body: [String: Any]) {
         guard let type = body["type"] as? String else { return }
+        if type != "bridgeReady" {
+            guard let expectedSession = documentSessionToken,
+                  body["sessionID"] as? String == expectedSession else {
+                return
+            }
+        }
 
         do {
             switch type {
@@ -850,6 +894,13 @@ final class EditorModel: ObservableObject {
     func setActiveHTMLRuntimeMode(_ mode: HTMLRuntimeMode) {
         guard documentMode == "html", let activeTabID, let index = activeTabIndex else { return }
         guard tabs[index].runtimeMode != mode else { return }
+        guard activeDocumentOperationToken == nil,
+              openRequestToken == nil,
+              !isDocumentOperationInProgress,
+              !isCapturingTabSnapshot else {
+            status = "请等待当前文档操作完成后再切换运行模式"
+            return
+        }
 
         if mode == .live {
             let alert = NSAlert()
@@ -864,11 +915,51 @@ final class EditorModel: ObservableObject {
             }
         }
 
-        captureActiveTabSnapshot { [weak self] in
-            guard let self, let currentIndex = self.tabs.firstIndex(where: { $0.id == activeTabID }) else { return }
-            self.tabs[currentIndex].runtimeMode = mode
-            self.loadTab(id: activeTabID)
-            self.status = mode == .safe ? "已切换到静态安全模式" : "已启用动态兼容模式"
+        guard self.activeTabID == activeTabID, let context = beginDocumentOperation() else { return }
+        captureActiveTabSnapshot(force: true) { [weak self] snapshotSucceeded in
+            guard let self else { return }
+            guard snapshotSucceeded else {
+                self.finishDocumentOperation(context)
+                return
+            }
+            guard self.isCurrentDocumentOperation(context) else {
+                self.finishDocumentOperation(context)
+                self.status = "切换期间文档已发生变化，请重试"
+                return
+            }
+
+            self.applyHTMLRuntimeSecurity(mode) { [weak self] result in
+                guard let self else { return }
+                guard self.isCurrentDocumentSession(context.documentSessionToken),
+                      self.activeTabID == context.tabID,
+                      let currentIndex = self.tabs.firstIndex(where: { $0.id == context.tabID }) else {
+                    self.finishDocumentOperation(context)
+                    return
+                }
+                switch result {
+                case .success:
+                    guard self.isCurrentDocumentOperation(context) else {
+                        self.applyHTMLRuntimeSecurity(context.runtimeMode) { [weak self] restored in
+                            guard let self else { return }
+                            defer { self.finishDocumentOperation(context) }
+                            guard self.isCurrentDocumentSession(context.documentSessionToken) else { return }
+                            if case .failure(let error) = restored {
+                                self.status = "恢复运行模式失败：\(error.localizedDescription)"
+                            } else {
+                                self.status = "切换期间文档已发生变化，请重试"
+                            }
+                        }
+                        return
+                    }
+                    self.tabs[currentIndex].runtimeMode = mode
+                    self.finishDocumentOperation(context)
+                    self.loadTab(id: activeTabID)
+                    self.status = mode == .safe ? "已切换到静态安全模式" : "已启用动态兼容模式"
+                case .failure(let error):
+                    self.finishDocumentOperation(context)
+                    self.status = "无法切换运行模式：\(error.localizedDescription)"
+                }
+            }
         }
     }
 
@@ -888,6 +979,10 @@ final class EditorModel: ObservableObject {
     }
 
     func activateTab(_ id: UUID) {
+        guard !isCapturingHTMLVisualSnapshot else {
+            status = "画面对比捕获完成后即可切换标签页"
+            return
+        }
         guard !isDocumentOperationInProgress else {
             status = "当前文档操作完成后才能切换标签页"
             return
@@ -1028,19 +1123,37 @@ final class EditorModel: ObservableObject {
 
         isFileDropTargeted = false
         status = openableURLs.count == 1 ? "正在打开 \(openableURLs[0].lastPathComponent)..." : "正在打开 \(openableURLs.count) 个文件..."
-        captureActiveTabSnapshot { [weak self] in
-            guard let self else { return }
+        let requestToken = UUID()
+        openRequestToken = requestToken
+        isDocumentOperationInProgress = true
+        captureActiveTabSnapshot(force: true) { [weak self] snapshotSucceeded in
+            Task { @MainActor in
+                guard let self, self.openRequestToken == requestToken else { return }
+                guard snapshotSucceeded else {
+                    self.finishOpenRequest(requestToken)
+                    self.status = "无法读取当前文档，已取消打开其他文件"
+                    return
+                }
 
-            DispatchQueue.global(qos: .userInitiated).async {
-                let results = openableURLs.map(readOpenTabPayload)
+                DispatchQueue.global(qos: .userInitiated).async {
+                    let results = openableURLs.map(readOpenTabPayload)
 
-                DispatchQueue.main.async { [weak self] in
-                    Task { @MainActor in
-                        self?.applyOpenTabReadResults(results)
+                    DispatchQueue.main.async { [weak self] in
+                        Task { @MainActor in
+                            guard let self, self.openRequestToken == requestToken else { return }
+                            defer { self.finishOpenRequest(requestToken) }
+                            self.applyOpenTabReadResults(results)
+                        }
                     }
                 }
             }
         }
+    }
+
+    private func finishOpenRequest(_ token: UUID) {
+        guard openRequestToken == token else { return }
+        openRequestToken = nil
+        isDocumentOperationInProgress = false
     }
 
     func openDroppedFiles(from providers: [NSItemProvider]) -> Bool {
@@ -1099,31 +1212,9 @@ final class EditorModel: ObservableObject {
         safety.editWarningShown = true
         tabSafetyInfo[activeTabID] = safety
 
-        let alert = NSAlert()
-        alert.messageText = "修改前请确认原始文件已备份"
-        if let warning = safety.warning {
-            alert.informativeText = "\(warning)\n\n建议先在 Finder 里复制一份原始 HTML，再继续精修。"
-            alert.alertStyle = .warning
-        } else if let backupURL = safety.backupURL {
-            let verb = safety.backupCreated ? "已自动创建原始备份" : "已保留已有原始备份"
-            alert.informativeText = "\(verb)：\(backupURL.lastPathComponent)\n\n保存覆盖前还会写入 `.chiselo-history` 版本快照。重要交付文件建议先确认这份备份存在。"
-            alert.alertStyle = .informational
-        } else {
-            alert.informativeText = "当前文件还没有可确认的自动备份。重要 HTML 建议先复制一份原始文件，再继续修改。"
-            alert.alertStyle = .warning
-        }
-        alert.addButton(withTitle: "继续修改")
-        alert.addButton(withTitle: "打开备份位置")
-
-        let response = alert.runModal()
-        if response == .alertSecondButtonReturn, let backupURL = safety.backupURL {
-            NSWorkspace.shared.activateFileViewerSelecting([backupURL])
-            status = "已显示原始备份：\(backupURL.lastPathComponent)"
-        } else if let backupURL = safety.backupURL {
-            status = "修改前备份已确认：\(backupURL.lastPathComponent)"
-        } else {
-            status = "请确认已自行备份原始文件"
-        }
+        // documentDirty may arrive during pointerdown. A modal run loop steals
+        // pointerup and breaks the first drag; the existing status/banner is safe.
+        status = activeBackupReminderText ?? "保存前会自动保留版本快照"
     }
 
     func saveDeck() {
@@ -1158,6 +1249,10 @@ final class EditorModel: ObservableObject {
     @discardableResult
     private func saveTabSnapshot(id: UUID) -> Bool {
         guard let index = tabs.firstIndex(where: { $0.id == id }) else { return false }
+        if id == activeTabID && !isDocumentRuntimeReady {
+            status = "编辑器文档尚未安全载入，请先重新打开"
+            return false
+        }
         let tab = tabs[index]
 
         if tab.mode == "html" {
@@ -1166,18 +1261,37 @@ final class EditorModel: ObservableObject {
                 return false
             }
 
+            if tab.url != nil {
+                guard let diagnostics = tab.diagnostics else {
+                    activateTab(id)
+                    status = "请在此标签页完成预检后保存"
+                    return false
+                }
+                switch presentHTMLSaveReviewIfNeeded(url: url, diagnostics: diagnostics, tabID: id) {
+                case .save: break
+                case .review:
+                    activateTab(id)
+                    isExportPreflightPresented = true
+                    return false
+                case .cancel:
+                    status = "已取消保存"
+                    return false
+                }
+            }
             do {
                 let payload = HTMLDocumentSavePayload(html: tab.content, localStylesheets: tab.localStylesheets)
                 let persistence = try persistHTMLDocumentSavePayload(payload, to: url, safeFileHistory: safeFileHistory)
                 tabs[index].url = url
                 tabs[index].title = tabTitle(for: url)
-                tabs[index].originalContent = tab.content
+                tabs[index].originalContent = normalizeHTMLUTF8Declaration(tab.content)
+                tabs[index].content = normalizeHTMLUTF8Declaration(tab.content)
                 tabs[index].localStylesheets = []
+                tabs[index].dirtyStylesheetFileURLs = []
                 tabs[index].needsSnapshot = false
                 tabs[index].hasUnsavedChanges = false
                 if activeTabID == id {
                     openedURL = url
-                    markEditorSaved(tab.content)
+                    markEditorSaved(tabs[index].content)
                 }
                 status = htmlSaveStatus(for: url, persistence: persistence)
                 return true
@@ -1198,6 +1312,7 @@ final class EditorModel: ObservableObject {
             tabs[index].url = url
             tabs[index].title = tabTitle(for: url)
             tabs[index].originalContent = tab.content
+            tabs[index].content = tab.content
             tabs[index].needsSnapshot = false
             tabs[index].hasUnsavedChanges = false
             if activeTabID == id {
@@ -1245,10 +1360,11 @@ final class EditorModel: ObservableObject {
             return
         }
 
+        let sessionID = documentSessionToken
         let source = "JSON.stringify(window.ChiseloEditor?.selectNodesForSelectedStylesheetRule?.() ?? null);"
         webView?.evaluateJavaScript(source) { [weak self] result, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.isCurrentDocumentSession(sessionID) else { return }
 
                 if let error {
                     self.status = "定位规则命中对象失败：\(error.localizedDescription)"
@@ -1341,6 +1457,13 @@ final class EditorModel: ObservableObject {
     }
 
     private func restoreSnapshot(at snapshotURL: URL) {
+        guard activeDocumentOperationToken == nil,
+              openRequestToken == nil,
+              !isDocumentOperationInProgress,
+              !isCapturingTabSnapshot else {
+            status = "当前文档操作完成后才能恢复版本快照"
+            return
+        }
         guard let openedURL else {
             status = "当前文件还没有保存位置"
             return
@@ -1431,7 +1554,7 @@ final class EditorModel: ObservableObject {
         }
         status = "Rendering PDF..."
 
-        exportCurrentHTML(for: context) { [weak self] result in
+        exportCurrentHTML(for: context, rendering: true) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let html):
@@ -1458,7 +1581,7 @@ final class EditorModel: ObservableObject {
         }
         status = "Exporting editable PPTX..."
 
-        exportCurrentHTML(for: context) { [weak self] result in
+        exportCurrentHTML(for: context, rendering: true) { [weak self] result in
             guard let self else { return }
             switch result {
             case .success(let html):
@@ -1538,6 +1661,11 @@ final class EditorModel: ObservableObject {
             webView.evaluateJavaScript(script) { [weak self] result, error in
                 Task { @MainActor in
                     guard let self else { return }
+                    guard self.isCurrentDocumentOperation(context) else {
+                        self.status = "转换期间文档已发生变化，已取消转换"
+                        self.finishDocumentOperation(context)
+                        return
+                    }
 
                     if let error {
                         self.status = "转换可编辑版失败：\(error.localizedDescription)"
@@ -1574,10 +1702,10 @@ final class EditorModel: ObservableObject {
 
     private func exportCurrentHTML(
         for context: DocumentOperationContext,
+        rendering: Bool = false,
         completion: @escaping (Result<String, Error>) -> Void
     ) {
-        guard activeDocumentOperationToken == context.token,
-              activeTabID == context.tabID else {
+        guard isCurrentDocumentOperation(context) else {
             completion(.failure(DocumentOperationError.documentChanged))
             return
         }
@@ -1586,7 +1714,7 @@ final class EditorModel: ObservableObject {
             return
         }
 
-        webView.evaluateJavaScript("window.ChiseloEditor?.exportHTML();") { [weak self] result, error in
+        webView.evaluateJavaScript(rendering ? "window.ChiseloEditor?.exportHTMLForRendering();" : "window.ChiseloEditor?.exportHTML();") { [weak self] result, error in
             Task { @MainActor in
                 guard let self else { return }
 
@@ -1600,8 +1728,7 @@ final class EditorModel: ObservableObject {
                     return
                 }
 
-                guard self.activeDocumentOperationToken == context.token,
-                      self.activeTabID == context.tabID else {
+                guard self.isCurrentDocumentOperation(context) else {
                     completion(.failure(DocumentOperationError.documentChanged))
                     return
                 }
@@ -1649,26 +1776,15 @@ final class EditorModel: ObservableObject {
             return
         }
 
-        exporter.renderPages { [weak self] result in
+        exporter.renderPDFPages { [weak self] result in
             Task { @MainActor in
                 guard let self else { return }
                 self.activeRenderExporter = nil
-
-                switch result {
-                case .success(let pages):
-                    do {
-                        switch format {
-                        case .pdf:
-                            try HTMLRenderExporter.writePDF(pages: pages, to: outputURL)
-                        case .pptx:
-                            break
-                        }
-                        self.status = "Exported \(outputURL.lastPathComponent) (\(pages.count) page\(pages.count == 1 ? "" : "s"))"
-                    } catch {
-                        self.status = "Export failed: \(error.localizedDescription)"
-                    }
-
-                case .failure(let error):
+                do {
+                    let pages = try result.get()
+                    try HTMLRenderExporter.writeVectorPDF(pages: pages, to: outputURL)
+                    self.status = "已导出可搜索 PDF：\(outputURL.lastPathComponent)（\(pages.count) 页）"
+                } catch {
                     self.status = "Export failed: \(error.localizedDescription)"
                 }
                 completion()
@@ -1750,6 +1866,7 @@ final class EditorModel: ObservableObject {
 
     private func markActiveTabDirty() {
         guard let index = activeTabIndex else { return }
+        documentMutationRevision += 1
         if !tabs[index].needsSnapshot {
             tabs[index].needsSnapshot = true
         }
@@ -1796,10 +1913,11 @@ final class EditorModel: ObservableObject {
             return
         }
 
+        let sessionID = documentSessionToken
         let source = "JSON.stringify(window.ChiseloEditor?.applySelectedHTMLSource?.(\(literal)) ?? null);"
         webView?.evaluateJavaScript(source) { [weak self] result, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.isCurrentDocumentSession(sessionID) else { return }
 
                 if let error {
                     self.status = "源码片段应用失败：\(error.localizedDescription)"
@@ -1848,10 +1966,11 @@ final class EditorModel: ObservableObject {
             return
         }
 
+        let sessionID = documentSessionToken
         let source = "JSON.stringify(window.ChiseloEditor?.applySelectedHTMLAttributes?.(\(json)) ?? null);"
         webView?.evaluateJavaScript(source) { [weak self] result, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.isCurrentDocumentSession(sessionID) else { return }
 
                 if let error {
                     self.status = "HTML 属性应用失败：\(error.localizedDescription)"
@@ -1891,10 +2010,11 @@ final class EditorModel: ObservableObject {
             return
         }
 
+        let sessionID = documentSessionToken
         let source = "JSON.stringify(window.ChiseloEditor?.applySelectedStylesheetRule?.(\(literal)) ?? null);"
         webView?.evaluateJavaScript(source) { [weak self] result, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.isCurrentDocumentSession(sessionID) else { return }
 
                 if let error {
                     self.status = "CSS 规则应用失败：\(error.localizedDescription)"
@@ -1933,21 +2053,35 @@ final class EditorModel: ObservableObject {
             completion("CSS 规则包含无法提交的字符")
             return
         }
+        guard let webView, let sessionID = documentSessionToken else {
+            completion("CSS 规则校验失败")
+            return
+        }
 
+        stylesheetValidationRequestID += 1
+        let requestID = stylesheetValidationRequestID
         let source = "JSON.stringify(window.ChiseloEditor?.validateSelectedStylesheetRule?.(\(literal)) ?? null);"
-        webView?.evaluateJavaScript(source) { result, _ in
-            guard let json = result as? String,
-                  json != "null",
-                  let data = json.data(using: .utf8),
-                  let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-                completion("CSS 规则校验失败")
-                return
-            }
+        webView.evaluateJavaScript(source) { [weak self] result, _ in
+            Task { @MainActor in
+                guard let self,
+                      self.stylesheetValidationRequestID == requestID,
+                      self.isCurrentDocumentSession(sessionID) else {
+                    completion(nil)
+                    return
+                }
+                guard let json = result as? String,
+                      json != "null",
+                      let data = json.data(using: .utf8),
+                      let object = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                    completion("CSS 规则校验失败")
+                    return
+                }
 
-            if (object["ok"] as? Bool) == true {
-                completion(nil)
-            } else {
-                completion(object["reason"] as? String ?? "CSS 规则校验失败")
+                if (object["ok"] as? Bool) == true {
+                    completion(nil)
+                } else {
+                    completion(object["reason"] as? String ?? "CSS 规则校验失败")
+                }
             }
         }
     }
@@ -1963,10 +2097,11 @@ final class EditorModel: ObservableObject {
             return
         }
 
+        let sessionID = documentSessionToken
         let source = "JSON.stringify(window.ChiseloEditor?.setPseudoPreviewState?.(\(literal)) ?? null);"
         webView?.evaluateJavaScript(source) { [weak self] result, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.isCurrentDocumentSession(sessionID) else { return }
 
                 if let error {
                     self.status = "伪类预览切换失败：\(error.localizedDescription)"
@@ -2017,6 +2152,7 @@ final class EditorModel: ObservableObject {
 
         sourceDraftValidationRequestID += 1
         let requestID = sourceDraftValidationRequestID
+        let sessionID = documentSessionToken
         let source = "JSON.stringify(window.ChiseloEditor?.validateSelectedHTMLSource?.(\(literal)) ?? null);"
         webView?.evaluateJavaScript(source) { [weak self] result, error in
             Task { @MainActor in
@@ -2024,7 +2160,8 @@ final class EditorModel: ObservableObject {
                     completion(nil)
                     return
                 }
-                guard requestID == self.sourceDraftValidationRequestID else {
+                guard requestID == self.sourceDraftValidationRequestID,
+                      sessionID.flatMap({ self.isCurrentDocumentSession($0) }) == true else {
                     completion(nil)
                     return
                 }
@@ -2058,10 +2195,11 @@ final class EditorModel: ObservableObject {
         }
 
         guard let literal = jsStringLiteral(changeKey) else { return }
+        let sessionID = documentSessionToken
         let source = "JSON.stringify(window.ChiseloEditor?.revertVisualChange?.(\(literal)) ?? null);"
         webView?.evaluateJavaScript(source) { [weak self] result, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.isCurrentDocumentSession(sessionID) else { return }
 
                 if let error {
                     self.status = "视觉变更回退失败：\(error.localizedDescription)"
@@ -2089,10 +2227,11 @@ final class EditorModel: ObservableObject {
 
     func refreshHTMLDiagnostics() {
         guard hasOpenDocument, documentMode == "html" else { return }
+        let sessionID = documentSessionToken
 
         webView?.evaluateJavaScript("JSON.stringify(window.ChiseloEditor?.getImportDiagnostics?.() ?? null);") { [weak self] result, error in
             Task { @MainActor in
-                guard let self else { return }
+                guard let self, self.isCurrentDocumentSession(sessionID) else { return }
 
                 if let error {
                     self.status = "预检刷新失败：\(error.localizedDescription)"
@@ -2114,9 +2253,10 @@ final class EditorModel: ObservableObject {
     private func capturePendingHTMLVisualBaselineIfNeeded() {
         guard pendingHTMLVisualBaselineCapture, documentMode == "html" else { return }
         pendingHTMLVisualBaselineCapture = false
+        let sessionID = documentSessionToken
 
         captureHTMLVisualSnapshot { [weak self] image in
-            guard let self else { return }
+            guard let self, self.isCurrentDocumentSession(sessionID) else { return }
             self.htmlVisualBaselineImage = image
             self.updatePublished(
                 \.htmlVisualSnapshotPair,
@@ -2185,18 +2325,9 @@ final class EditorModel: ObservableObject {
         let contentWidth = max(1, EditorBridgeDecoder.cgFloat(object["contentWidth"]) ?? 1)
         let contentHeight = max(1, EditorBridgeDecoder.cgFloat(object["contentHeight"]) ?? EditorBridgeDecoder.cgFloat(object["height"]) ?? 1)
         let viewportHeight = max(1, (object["rect"] as? [String: Any]).flatMap { EditorBridgeDecoder.cgFloat($0["height"]) } ?? contentHeight)
-        let maxSegments = 6
-        var segments: [CGFloat] = []
-        let maxOffset = max(0, contentHeight - viewportHeight)
-        if maxOffset <= 0 {
-            segments = [0]
-        } else {
-            let naturalCount = Int(ceil(contentHeight / viewportHeight))
-            let count = min(maxSegments, max(2, naturalCount))
-            for index in 0..<count {
-                let progress = CGFloat(index) / CGFloat(max(count - 1, 1))
-                segments.append(maxOffset * progress)
-            }
+        let segments = visualSnapshotSegmentOffsets(contentHeight: contentHeight, viewportHeight: viewportHeight)
+        if segments.isEmpty {
+            status = "页面过长，无法生成完整像素对比；请使用对象级变更复核"
         }
         return VisualSnapshotCapturePlan(contentWidth: contentWidth, contentHeight: contentHeight, viewportHeight: viewportHeight, segments: Array(Set(segments)).sorted())
     }
@@ -2260,7 +2391,17 @@ final class EditorModel: ObservableObject {
                                 return
                             }
                             if let image {
-                                captures.append((offset: offset, image: image))
+                                let width = min(image.size.width, sqrt(8_000_000 * plan.contentWidth / plan.contentHeight))
+                                let size = NSSize(width: max(1, width), height: max(1, image.size.height * width / max(image.size.width, 1)))
+                                let reduced = NSImage(size: size)
+                                reduced.lockFocus()
+                                image.draw(in: NSRect(origin: .zero, size: size))
+                                reduced.unlockFocus()
+                                let actualOffset = EditorBridgeDecoder.cgFloat(snapshotObject["offsetY"]) ?? offset
+                                captures.append((offset: actualOffset, image: reduced))
+                            } else {
+                                finish(nil)
+                                return
                             }
                             captureNext(index: index + 1)
                         }
@@ -2278,7 +2419,8 @@ final class EditorModel: ObservableObject {
             return first
         }
 
-        let width = max(1, first.size.width)
+        let maximumPixels: CGFloat = 8_000_000
+        let width = max(1, min(first.size.width, sqrt(maximumPixels * plan.contentWidth / plan.contentHeight)))
         let scale = width / max(plan.contentWidth, 1)
         let height = max(1, plan.contentHeight * scale)
         let result = NSImage(size: NSSize(width: width, height: height))
@@ -2286,8 +2428,9 @@ final class EditorModel: ObservableObject {
         NSColor.white.setFill()
         NSRect(x: 0, y: 0, width: width, height: height).fill()
         for capture in captures {
-            let y = max(0, height - capture.offset * scale - capture.image.size.height)
-            capture.image.draw(in: NSRect(x: 0, y: y, width: width, height: capture.image.size.height), from: .zero, operation: .copy, fraction: 1.0)
+            let captureHeight = capture.image.size.height * width / max(capture.image.size.width, 1)
+            let y = max(0, height - capture.offset * scale - captureHeight)
+            capture.image.draw(in: NSRect(x: 0, y: y, width: width, height: captureHeight), from: .zero, operation: .copy, fraction: 1.0)
         }
         result.unlockFocus()
         return result
@@ -2463,8 +2606,9 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    private func loadDeckJSON(_ json: String) {
+    private func loadDeckJSON(_ json: String, historySnapshotBase64: String? = nil) {
         guard let data = json.data(using: .utf8) else { return }
+        let sessionID = beginDocumentSession()
 
         do {
             let decodedDeck = try JSONDecoder().decode(EditorDeck.self, from: data)
@@ -2479,7 +2623,14 @@ final class EditorModel: ObservableObject {
             refreshDocumentStats()
             status = "画布精修：\(openedURL?.lastPathComponent ?? "未命名")"
             let base64 = data.base64EncodedString()
-            runJavaScript("window.ChiseloEditor?.loadDeckFromBase64('\(base64)');")
+            let historyLiteral = historySnapshotBase64.flatMap(jsStringLiteral) ?? "null"
+            let sessionLiteral = jsStringLiteral(sessionID) ?? "null"
+            runJavaScript("window.ChiseloEditor?.loadDeckFromBase64('\(base64)', \(historyLiteral), \(sessionLiteral));") { [weak self] error in
+                Task { @MainActor in
+                    guard let self, self.isCurrentDocumentSession(sessionID) else { return }
+                    self.isDocumentRuntimeReady = error == nil
+                }
+            }
         } catch {
             status = "Chiselo 项目无效：\(error.localizedDescription)"
         }
@@ -2489,14 +2640,19 @@ final class EditorModel: ObservableObject {
         _ html: String,
         from url: URL?,
         stylesheetOverrides: [HTMLLocalStylesheetSavePayload] = [],
+        dirtyStylesheetFileURLs: [String] = [],
+        historySnapshotBase64: String? = nil,
         runtimeMode: HTMLRuntimeMode = .safe,
         originalHTML: String? = nil,
         documentModified: Bool = false
     ) {
+        let sessionID = beginDocumentSession()
+        let integrityToken = UUID().uuidString
         let editorHTML = injectLocalStylesheetMirrors(
             into: html,
             relativeTo: url,
-            stylesheetOverrides: stylesheetOverrides
+            stylesheetOverrides: stylesheetOverrides,
+            integrityToken: integrityToken
         )
         guard let data = editorHTML.data(using: .utf8) else { return }
         resetHTMLVisualSnapshots()
@@ -2515,14 +2671,28 @@ final class EditorModel: ObservableObject {
         let baseHref = url?.deletingLastPathComponent().absoluteString ?? ""
         guard let baseLiteral = jsStringLiteral(baseHref) else { return }
         guard let runtimeLiteral = jsStringLiteral(runtimeMode.rawValue) else { return }
+        guard let integrityLiteral = jsStringLiteral(integrityToken) else { return }
+        guard let sessionLiteral = jsStringLiteral(sessionID) else { return }
+        guard let dirtyStylesheetsData = try? JSONSerialization.data(withJSONObject: dirtyStylesheetFileURLs),
+              let dirtyStylesheetsJSON = String(data: dirtyStylesheetsData, encoding: .utf8) else { return }
+        let historyLiteral = historySnapshotBase64.flatMap(jsStringLiteral) ?? "null"
         let previewWidth = htmlPreviewDevice.viewportWidth.map(String.init) ?? "null"
-        let source = "window.ChiseloEditor?.openHTMLFromBase64('\(base64)', \(baseLiteral), { runtimeMode: \(runtimeLiteral), previewWidth: \(previewWidth), originalSourceBase64: '\(originalBase64)', documentModified: \(documentModified ? "true" : "false") })?.catch(error => console.error(error));"
+        let source = "window.ChiseloEditor?.openHTMLFromBase64('\(base64)', \(baseLiteral), { runtimeMode: \(runtimeLiteral), integrityToken: \(integrityLiteral), sessionID: \(sessionLiteral), previewWidth: \(previewWidth), originalSourceBase64: '\(originalBase64)', documentModified: \(documentModified ? "true" : "false"), dirtyStylesheetFileURLs: \(dirtyStylesheetsJSON), historySnapshotBase64: \(historyLiteral) });"
         applyHTMLRuntimeSecurity(runtimeMode) { [weak self] result in
-            guard let self else { return }
+            guard let self, self.isCurrentDocumentSession(sessionID) else { return }
             switch result {
             case .success:
-                self.runJavaScript(source)
+                self.runJavaScript(source) { [weak self] error in
+                    Task { @MainActor in
+                        guard let self, self.isCurrentDocumentSession(sessionID) else { return }
+                        self.isDocumentRuntimeReady = error == nil
+                        if let error {
+                            self.status = "无法载入 HTML：\(error.localizedDescription)"
+                        }
+                    }
+                }
             case .failure(let error):
+                self.isDocumentRuntimeReady = false
                 self.status = "无法载入 HTML：\(error.localizedDescription)"
             }
         }
@@ -2540,12 +2710,14 @@ final class EditorModel: ObservableObject {
         webView.applyRuntimeSecurity(securityMode, completion: completion)
     }
 
-    private func runJavaScript(_ source: String) {
+    private func runJavaScript(_ source: String, completion: ((Error?) -> Void)? = nil) {
         webView?.evaluateJavaScript(source) { [weak self] _, error in
-            guard let error else { return }
-            Task { @MainActor in
-                self?.status = "JavaScript failed: \(error.localizedDescription)"
+            if let error {
+                Task { @MainActor in
+                    self?.status = "JavaScript failed: \(error.localizedDescription)"
+                }
             }
+            completion?(error)
         }
     }
 
@@ -2553,7 +2725,7 @@ final class EditorModel: ObservableObject {
         guard let url = chooseSaveURL(defaultName: defaultName, contentTypes: [.html]) else { return }
 
         do {
-            try html.write(to: url, atomically: true, encoding: .utf8)
+            try normalizeHTMLUTF8Declaration(html).write(to: url, atomically: true, encoding: .utf8)
             status = "Exported \(url.lastPathComponent)"
         } catch {
             status = "Export failed: \(error.localizedDescription)"
@@ -2603,6 +2775,11 @@ final class EditorModel: ObservableObject {
                     }
                 }
 
+                guard self.isCurrentDocumentOperation(context) else {
+                    self.status = "保存期间文档已发生切换或修改，请重新保存"
+                    return
+                }
+
                 do {
                     let persistence = try persistHTMLDocumentSavePayload(payload, to: url, safeFileHistory: self.safeFileHistory)
                     if self.activeTabID == context.tabID {
@@ -2621,8 +2798,7 @@ final class EditorModel: ObservableObject {
         for context: DocumentOperationContext,
         completion: @escaping (Result<HTMLDocumentSavePayload, Error>) -> Void
     ) {
-        guard activeDocumentOperationToken == context.token,
-              activeTabID == context.tabID else {
+        guard isCurrentDocumentOperation(context) else {
             completion(.failure(DocumentOperationError.documentChanged))
             return
         }
@@ -2654,8 +2830,7 @@ final class EditorModel: ObservableObject {
                     return
                 }
 
-                guard self.activeDocumentOperationToken == context.token,
-                      self.activeTabID == context.tabID else {
+                guard self.isCurrentDocumentOperation(context) else {
                     completion(.failure(DocumentOperationError.documentChanged))
                     return
                 }
@@ -2702,7 +2877,7 @@ final class EditorModel: ObservableObject {
         }
     }
 
-    private func presentHTMLSaveReviewIfNeeded(url: URL, diagnostics: HTMLDiagnostics) -> SaveReviewDecision {
+    private func presentHTMLSaveReviewIfNeeded(url: URL, diagnostics: HTMLDiagnostics, tabID: UUID? = nil) -> SaveReviewDecision {
         let visualChangeCount = diagnostics.visualChangeCount ?? 0
         let issueCount = diagnostics.issueCount
         let warningCount = diagnostics.warningCount
@@ -2710,7 +2885,7 @@ final class EditorModel: ObservableObject {
             return .save
         }
 
-        let safety = activeTabID.flatMap { tabSafetyInfo[$0] }
+        let safety = (tabID ?? activeTabID).flatMap { tabSafetyInfo[$0] }
         let alert = NSAlert()
         alert.messageText = "保存前复核这次 HTML 修改？"
         alert.informativeText = saveReviewSummary(url: url, diagnostics: diagnostics, safety: safety)
@@ -2917,8 +3092,15 @@ final class EditorModel: ObservableObject {
             status = "请先打开项目或拖入 HTML 文件"
             return nil
         }
-        guard activeDocumentOperationToken == nil else {
-            status = "请等待当前保存、导出或转换完成"
+        guard isDocumentRuntimeReady,
+              activeDocumentOperationToken == nil,
+              openRequestToken == nil,
+              !isDocumentOperationInProgress else {
+            status = isDocumentRuntimeReady ? "请等待当前保存、导出或转换完成" : "编辑器文档尚未安全载入，请先重新打开"
+            return nil
+        }
+        guard let sessionToken = documentSessionToken else {
+            status = "编辑器文档会话已失效，请重新打开"
             return nil
         }
 
@@ -2931,8 +3113,17 @@ final class EditorModel: ObservableObject {
             tabID: tab.id,
             url: tab.url,
             runtimeMode: tab.runtimeMode,
-            title: tab.title
+            title: tab.title,
+            mutationRevision: documentMutationRevision,
+            documentSessionToken: sessionToken
         )
+    }
+
+    private func isCurrentDocumentOperation(_ context: DocumentOperationContext) -> Bool {
+        activeDocumentOperationToken == context.token
+            && activeTabID == context.tabID
+            && documentSessionToken == context.documentSessionToken
+            && documentMutationRevision == context.mutationRevision
     }
 
     private func finishDocumentOperation(_ context: DocumentOperationContext) {
@@ -2942,7 +3133,9 @@ final class EditorModel: ObservableObject {
     }
 
     private func captureActiveTabSnapshot(completion: @escaping () -> Void) {
-        captureActiveTabSnapshot(force: false) { _ in completion() }
+        captureActiveTabSnapshot(force: true) { succeeded in
+            if succeeded { completion() }
+        }
     }
 
     private func captureActiveTabSnapshot(force: Bool, completion: @escaping (Bool) -> Void) {
@@ -2951,24 +3144,40 @@ final class EditorModel: ObservableObject {
             return
         }
 
+        guard !isCapturingTabSnapshot else { completion(false); return }
         guard force || tabs[index].needsSnapshot else {
             completion(true)
             return
         }
 
+        isCapturingTabSnapshot = true
+        tabs[index].visualSnapshots = htmlVisualSnapshotPair
         let mode = tabs[index].mode
         let tabID = tabs[index].id
+        let sessionID = documentSessionToken
+        let mutationRevision = documentMutationRevision
         let source: String
         if mode == "html" || documentMode == "html" {
-            source = "JSON.stringify(window.ChiseloEditor?.exportHTMLSavePayload?.() ?? { html: window.ChiseloEditor?.exportHTML?.() ?? '', localStylesheets: [] });"
+            source = "JSON.stringify(window.ChiseloEditor?.exportHTMLSavePayload?.(true) ?? { html: window.ChiseloEditor?.exportHTML?.() ?? '', localStylesheets: [] });"
         } else {
-            source = "JSON.stringify(window.ChiseloEditor?.getDeck?.() ?? null);"
+            source = "JSON.stringify({ deck: window.ChiseloEditor?.getDeck?.(), historySnapshotBase64: window.ChiseloEditor?.getHistorySnapshotBase64?.() });"
         }
 
         webView?.evaluateJavaScript(source) { [weak self] result, error in
             Task { @MainActor in
                 guard let self else { return }
+                guard self.isCurrentDocumentSession(sessionID), self.activeTabID == tabID else {
+                    self.isCapturingTabSnapshot = false
+                    completion(false)
+                    return
+                }
+                guard self.documentMutationRevision == mutationRevision else {
+                    self.isCapturingTabSnapshot = false
+                    self.captureActiveTabSnapshot(force: force, completion: completion)
+                    return
+                }
 
+                defer { self.isCapturingTabSnapshot = false }
                 if let error {
                     self.status = "Could not snapshot tab: \(error.localizedDescription)"
                     completion(false)
@@ -2980,21 +3189,37 @@ final class EditorModel: ObservableObject {
                     return
                 }
 
-                if let json = result as? String, mode == "html" {
-                    guard let data = json.data(using: .utf8),
-                          let payload = try? JSONDecoder().decode(HTMLDocumentSavePayload.self, from: data) else {
+                if mode == "html" {
+                    guard let json = result as? String,
+                          let data = json.data(using: .utf8),
+                          let payload = try? JSONDecoder().decode(HTMLDocumentSavePayload.self, from: data),
+                          !payload.html.isEmpty else {
                         self.status = "Could not snapshot tab: no HTML returned"
                         completion(false)
                         return
                     }
                     self.tabs[currentIndex].content = payload.html
                     self.tabs[currentIndex].localStylesheets = payload.localStylesheets
+                    self.tabs[currentIndex].dirtyStylesheetFileURLs = payload.dirtyStylesheetFileURLs ?? []
+                    self.tabs[currentIndex].historySnapshotBase64 = payload.historySnapshotBase64
+                    self.tabs[currentIndex].diagnostics = payload.diagnosticsJSON?.data(using: .utf8).flatMap {
+                        try? JSONDecoder().decode(HTMLDiagnostics.self, from: $0)
+                    }
                     self.tabs[currentIndex].hasUnsavedChanges = htmlDocumentSavePayloadHasChanges(
                         payload,
                         originalHTML: self.tabs[currentIndex].originalContent
                     )
                 } else if let json = result as? String, json != "null", mode == "deck" {
-                    let content = self.prettyDeckJSON(from: json) ?? json
+                    guard let data = json.data(using: .utf8),
+                          let envelope = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                          let deck = envelope["deck"],
+                          let deckData = try? JSONSerialization.data(withJSONObject: deck),
+                          let deckJSON = String(data: deckData, encoding: .utf8) else {
+                        completion(false)
+                        return
+                    }
+                    self.tabs[currentIndex].historySnapshotBase64 = envelope["historySnapshotBase64"] as? String
+                    let content = self.prettyDeckJSON(from: deckJSON) ?? deckJSON
                     self.tabs[currentIndex].content = content
                     self.tabs[currentIndex].hasUnsavedChanges = content != self.tabs[currentIndex].originalContent
                 } else if mode == "deck", let json = self.deckJSON {
@@ -3010,6 +3235,9 @@ final class EditorModel: ObservableObject {
     }
 
     private func resetToWelcome() {
+        documentSessionToken = nil
+        documentMutationRevision = 0
+        isDocumentRuntimeReady = false
         activeTabID = nil
         openedURL = nil
         tabSafetyInfo.removeAll()
@@ -3043,12 +3271,19 @@ final class EditorModel: ObservableObject {
                 tab.content,
                 from: tab.url,
                 stylesheetOverrides: tab.localStylesheets,
+                dirtyStylesheetFileURLs: tab.dirtyStylesheetFileURLs,
+                historySnapshotBase64: tab.historySnapshotBase64,
                 runtimeMode: tab.runtimeMode,
                 originalHTML: tab.originalContent.isEmpty ? tab.content : tab.originalContent,
                 documentModified: tab.hasUnsavedChanges
             )
+            if tab.visualSnapshots.baseline != nil {
+                htmlVisualBaselineImage = tab.visualSnapshots.baseline
+                htmlVisualSnapshotPair = tab.visualSnapshots
+                pendingHTMLVisualBaselineCapture = false
+            }
         } else {
-            loadDeckJSON(tab.content)
+            loadDeckJSON(tab.content, historySnapshotBase64: tab.historySnapshotBase64)
         }
 
         isSwitchingTabs = false
@@ -3171,14 +3406,15 @@ final class EditorModel: ObservableObject {
         tabs[index].url = url
         tabs[index].title = tabTitle(for: url)
         tabs[index].mode = mode
-        tabs[index].content = content
-        tabs[index].originalContent = content
+        tabs[index].content = mode == "html" ? normalizeHTMLUTF8Declaration(content) : content
+        tabs[index].originalContent = tabs[index].content
         tabs[index].localStylesheets = []
+        tabs[index].dirtyStylesheetFileURLs = []
         tabs[index].needsSnapshot = false
         tabs[index].hasUnsavedChanges = false
         guard activeTabID == id else { return }
         if mode == "html" {
-            markEditorSaved(content)
+            markEditorSaved(tabs[index].content)
         } else {
             clearEditorDirtyFlag()
         }

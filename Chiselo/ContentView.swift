@@ -854,28 +854,28 @@ private struct ExportPreflightPanel: View {
             LazyVGrid(columns: preflightScoreColumns, spacing: 12) {
                 ExportTargetScoreCard(
                     title: "HTML",
-                    subtitle: "画布导出",
-                    score: 96,
+                    subtitle: "固定画布 · 未自动评分",
+                    score: nil,
                     icon: "doc.text",
-                    detail: "当前内容已经是固定画布，HTML 导出风险较低。",
-                    color: scoreColor(96)
+                    detail: "当前内容已经是固定画布；HTML 导出后建议抽查页面尺寸和资源加载。",
+                    color: scoreColor(nil)
                 )
                 ExportTargetScoreCard(
                     title: "PDF",
-                    subtitle: "页面渲染",
-                    score: 96,
+                    subtitle: "页面渲染 · 未自动评分",
+                    score: nil,
                     icon: "doc.richtext",
-                    detail: "PDF 会按页面尺寸渲染，适合高保真交付。",
-                    color: scoreColor(96)
+                    detail: "PDF 会按页面尺寸渲染；字体和图片仍需在导出结果中抽查。",
+                    color: scoreColor(nil)
                 )
                 if model.workspaceMode == .advanced {
                     ExportTargetScoreCard(
                         title: "PPTX",
-                        subtitle: editableSummary.map { "可编辑性 \($0.pptxEditabilityScore)%" } ?? "对象可编辑",
-                        score: editableSummary?.pptxEditabilityScore ?? 90,
+                        subtitle: editableSummary.map { "可编辑性 \($0.pptxEditabilityScore)%" } ?? "对象可编辑性待复核",
+                        score: editableSummary?.pptxEditabilityScore,
                         icon: "rectangle.on.rectangle.angled",
-                        detail: editableSummary?.pptxDetail ?? "文本、图片和形状会尽量保留为可编辑对象。",
-                        color: scoreColor(editableSummary?.pptxEditabilityScore ?? 90)
+                        detail: editableSummary?.pptxDetail ?? "文本、图片和形状会尽量保留为可编辑对象，导出后需确认实际映射结果。",
+                        color: scoreColor(editableSummary?.pptxEditabilityScore)
                     )
                 }
             }
@@ -944,7 +944,8 @@ private struct ExportPreflightPanel: View {
         MaterialTheme.accentSuccess
     }
 
-    private func scoreColor(_ score: Int) -> Color {
+    private func scoreColor(_ score: Int?) -> Color {
+        guard let score else { return MaterialTheme.muted }
         if score >= 85 { return successColor }
         if score >= 65 { return MaterialTheme.accentWarning }
         return MaterialTheme.accentDanger
@@ -961,7 +962,7 @@ private struct ExportPreflightPanel: View {
 private struct ExportTargetScoreCard: View {
     var title: String
     var subtitle: String
-    var score: Int
+    var score: Int?
     var icon: String
     var detail: String
     var color: Color
@@ -985,9 +986,15 @@ private struct ExportTargetScoreCard: View {
                 }
             }
 
-            Text("\(score)%")
-                .font(.system(size: 28, weight: .heavy, design: .rounded))
-                .foregroundStyle(color)
+            if let score {
+                Text("\(score)%")
+                    .font(.system(size: 28, weight: .heavy, design: .rounded))
+                    .foregroundStyle(color)
+            } else {
+                Text("—")
+                    .font(.system(size: 28, weight: .heavy, design: .rounded))
+                    .foregroundStyle(color)
+            }
 
             Text(detail)
                 .font(.system(size: 11, weight: .semibold))
@@ -3407,19 +3414,6 @@ private struct ThumbnailElementView: View, Equatable {
             Image(nsImage: nsImage)
                 .resizable()
                 .scaledToFill()
-        } else if let source = element.imageSource,
-                  let url = URL(string: source),
-                  ["http", "https", "file"].contains(url.scheme?.lowercased() ?? "") {
-            AsyncImage(url: url) { phase in
-                switch phase {
-                case .success(let image):
-                    image
-                        .resizable()
-                        .scaledToFill()
-                default:
-                    imagePlaceholder
-                }
-            }
         } else {
             imagePlaceholder
         }
@@ -3606,12 +3600,12 @@ private struct GeometryMetrics {
     }
 
     private func rounded(_ value: Double) -> String {
-        String(Int(value.rounded()))
+        displayInteger(value)
     }
 
     private func signed(_ value: Double) -> String {
-        let roundedValue = Int(value.rounded())
-        return roundedValue > 0 ? "+\(roundedValue)" : "\(roundedValue)"
+        let formatted = displayInteger(value)
+        return value > 0 ? "+\(formatted)" : formatted
     }
 }
 
@@ -3937,7 +3931,20 @@ private struct InspectorPanel: View {
 
     @ViewBuilder
     private var geometryGroup: some View {
-        if isGeometryLockedSelection {
+        if isInlineTextSelection {
+            GroupBox("行内文字") {
+                VStack(alignment: .leading, spacing: 10) {
+                    Text("保留段落中的自然断行。可直接改字和样式；移动或缩放请选中外层段落。")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(MaterialTheme.muted)
+                        .fixedSize(horizontal: false, vertical: true)
+                    HStack {
+                        CommandButton(title: "改文字", icon: "text.cursor", command: "editText")
+                        CommandButton(title: "父级", icon: "arrow.up.to.line", command: "selectParent")
+                    }
+                }
+            }
+        } else if isGeometryLockedSelection {
             GroupBox("表格安全编辑") {
                 VStack(alignment: .leading, spacing: 10) {
                     Text("单元格保持在表格流中，避免改动位置或尺寸时挤压、裁切其他单元格。")
@@ -5478,7 +5485,7 @@ private struct InspectorPanel: View {
     }
 
     private func formatMetric(_ value: Double) -> String {
-        String(Int(value.rounded()))
+        displayInteger(value)
     }
 
     private var isSelectedImage: Bool {
@@ -5505,7 +5512,11 @@ private struct InspectorPanel: View {
     }
 
     private var isGeometryLockedSelection: Bool {
-        model.documentMode == "html" && model.selectedElement?.editability == "table-structure"
+        model.documentMode == "html" && (model.selectedElement?.editability == "table-structure" || isInlineTextSelection)
+    }
+
+    private var isInlineTextSelection: Bool {
+        model.documentMode == "html" && model.selectedElement?.editability == "inline-flow"
     }
 
     private var isTableSelection: Bool {
@@ -5514,7 +5525,7 @@ private struct InspectorPanel: View {
 
     private func supportsTextControls(_ element: EditorElement) -> Bool {
         if element.type == "text" { return true }
-        return ["h1", "h2", "h3", "h4", "h5", "h6", "p", "span", "li", "button", "a", "label", "td", "th", "caption"].contains(selectedTagName)
+        return ["h1", "h2", "h3", "h4", "h5", "h6", "p", "span", "strong", "em", "b", "i", "u", "small", "code", "mark", "time", "sub", "sup", "li", "button", "a", "label", "td", "th", "caption"].contains(selectedTagName)
     }
 
     private func supportsImageControls(_ element: EditorElement) -> Bool {
@@ -5699,7 +5710,7 @@ private struct InspectorSelectionHeader: View {
                         .background(MaterialTheme.primary.opacity(0.10), in: RoundedRectangle(cornerRadius: MaterialTheme.radiusSmall - 2))
                 }
 
-                Text("\(Int(element.w)) x \(Int(element.h))  ·  X \(Int(element.x)), Y \(Int(element.y))")
+                Text("\(displayInteger(element.w)) x \(displayInteger(element.h))  ·  X \(displayInteger(element.x)), Y \(displayInteger(element.y))")
                     .font(.caption)
                     .foregroundStyle(MaterialTheme.muted)
 
@@ -6144,7 +6155,7 @@ private struct LayerStackRow: View, Equatable {
                         }
                     }
 
-                    Text("\(Int(element.x)), \(Int(element.y)) · \(Int(element.w)) x \(Int(element.h))")
+                    Text("\(displayInteger(element.x)), \(displayInteger(element.y)) · \(displayInteger(element.w)) x \(displayInteger(element.h))")
                         .font(.system(size: 10, weight: .semibold))
                         .foregroundStyle(isSelected ? Color.white.opacity(0.78) : MaterialTheme.muted)
                         .lineLimit(1)
@@ -6156,7 +6167,7 @@ private struct LayerStackRow: View, Equatable {
 
                 Spacer(minLength: 0)
 
-                Text("Z \(Int(element.z))")
+                Text("Z \(displayInteger(element.z))")
                     .font(.system(size: 9, weight: .heavy))
                     .monospacedDigit()
                     .foregroundStyle(isSelected ? Color.white.opacity(0.88) : MaterialTheme.primaryDark)
@@ -6303,6 +6314,8 @@ private extension EditorElement {
             return ("图片引用", note?.isEmpty == false ? note! : "这是 HTML 里的图片引用或占位，不是可替换图片节点。", "photo", MaterialTheme.accentWarning)
         case "table-structure":
             return ("表格内部对象", note?.isEmpty == false ? note! : "可改字、改样式或使用表格行列/单元格操作；移动位置请选中整张表。", "tablecells", MaterialTheme.accentDanger)
+        case "inline-flow":
+            return ("行内文字", note?.isEmpty == false ? note! : "保留原生断行；移动和缩放请选中外层段落。", "textformat", MaterialTheme.accentWarning)
         case "style-editable":
             return ("可调样式对象", note?.isEmpty == false ? note! : "形状、背景或边框已转为可调整对象。", "square.on.square", MaterialTheme.primary)
         case "whole-object":
@@ -6625,7 +6638,7 @@ private struct NumberField: View {
             .trimmingCharacters(in: .whitespacesAndNewlines)
             .replacingOccurrences(of: ",", with: ".")
 
-        guard let nextValue = Double(normalized), nextValue.isFinite else {
+        guard let nextValue = Double(normalized), nextValue.isFinite, abs(nextValue) <= 1_000_000_000 else {
             draftValue = formatted(value)
             return
         }
@@ -6638,7 +6651,7 @@ private struct NumberField: View {
 
     private func formatted(_ value: Double) -> String {
         if fractionLength == 0 {
-            return String(Int(value.rounded()))
+            return displayInteger(value)
         }
         return String(format: "%.\(fractionLength)f", value)
     }
@@ -6691,11 +6704,11 @@ private struct GeometryMetricCell: View {
     }
 
     private var formattedValue: String {
-        let rounded = Int(value.rounded())
-        if signed, rounded > 0 {
-            return "+\(rounded)"
+        let formatted = displayInteger(value)
+        if signed, value > 0 {
+            return "+\(formatted)"
         }
-        return "\(rounded)"
+        return formatted
     }
 }
 
@@ -6872,7 +6885,7 @@ private struct StatusBar: View {
             Spacer()
 
             if model.hasOpenDocument, let canvas = model.deck?.canvas {
-                Text("\(Int(canvas.width)) x \(Int(canvas.height))")
+                Text("\(displayInteger(canvas.width)) x \(displayInteger(canvas.height))")
                     .font(.caption)
                     .foregroundStyle(MaterialTheme.primary)
             } else if model.hasOpenDocument, model.documentMode == "html" {
@@ -6898,7 +6911,7 @@ private struct StatusSelectionSummary: View {
                 .frame(width: 4, height: 4)
             Image(systemName: iconName)
                 .font(.system(size: 10, weight: .bold))
-            Text("\(title)  \(Int(element.w)) x \(Int(element.h))")
+            Text("\(title)  \(displayInteger(element.w)) x \(displayInteger(element.h))")
                 .font(.caption)
                 .fontWeight(.semibold)
                 .lineLimit(1)
@@ -6906,7 +6919,7 @@ private struct StatusSelectionSummary: View {
         }
         .foregroundStyle(MaterialTheme.primaryDark)
         .padding(.leading, 6)
-        .accessibilityLabel("已选中 \(title)，尺寸 \(Int(element.w)) x \(Int(element.h))")
+        .accessibilityLabel("已选中 \(title)，尺寸 \(displayInteger(element.w)) x \(displayInteger(element.h))")
     }
 
     private var title: String {
@@ -7360,22 +7373,33 @@ private func namedCSSColor(_ value: String) -> Color? {
     }
 }
 
+private func displayInteger(_ value: Double) -> String {
+    guard value.isFinite else { return "—" }
+    guard abs(value) <= 1_000_000_000 else { return String(format: "%.3g", value) }
+    return String(Int(value.rounded()))
+}
+
 private func nsImageFromDataURL(_ value: String?) -> NSImage? {
     guard let value,
-          value.lowercased().hasPrefix("data:image"),
+          value.lowercased().hasPrefix("data:"),
+          value.count <= 30_000_000,
           let commaIndex = value.firstIndex(of: ",") else {
         return nil
     }
 
     let metadata = value[..<commaIndex].lowercased()
-    let payload = String(value[value.index(after: commaIndex)...])
-    let data: Data?
-    if metadata.contains(";base64") {
-        data = Data(base64Encoded: payload)
-    } else {
-        data = payload.removingPercentEncoding?.data(using: .utf8)
+    let mimeType = metadata.dropFirst(5).components(separatedBy: ";").first ?? ""
+    guard ["image/png", "image/jpeg", "image/jpg", "image/gif", "image/webp", "image/avif"].contains(mimeType),
+          metadata.contains(";base64") else {
+        return nil
     }
-
-    guard let data else { return nil }
-    return NSImage(data: data)
+    let payload = String(value[value.index(after: commaIndex)...])
+    guard let data = Data(base64Encoded: payload),
+          let image = NSImage(data: data),
+          image.size.width.isFinite,
+          image.size.height.isFinite,
+          image.size.width * image.size.height <= 40_000_000 else {
+        return nil
+    }
+    return image
 }

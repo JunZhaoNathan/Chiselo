@@ -92,7 +92,7 @@ final class HTMLResponsiveViewportTest: NSObject, WKNavigationDelegate, WKScript
             originalModeRestored: original?.mode === 'original' && original?.width === null
           };
           const failed = Object.entries(assertions).filter(([, passed]) => !passed);
-          if (failed.length) throw new Error(JSON.stringify({ failed, assertions, desktop, tablet, mobile, original, exportedAtMobile }));
+          if (failed.length) throw new Error(JSON.stringify({ failed, assertions, openedViewport, openedFrameRect: openedFrameRect?.toJSON(), openedCSSPixelWidth, desktop, tablet, mobile, original, exportedAtMobile }));
           window.webkit.messageHandlers.responsiveViewport.postMessage({ type: 'result', assertions, desktop, tablet, mobile });
         })().catch(error => {
           window.webkit.messageHandlers.responsiveViewport.postMessage({ type: 'error', message: String(error?.message || error) });

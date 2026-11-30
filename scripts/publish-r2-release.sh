@@ -77,6 +77,9 @@ require_file "$APPCAST_PATH"
 require_file "$LATEST_APPCAST_PATH"
 require_file "$INFO_PLIST"
 
+# Reject stale or mismatched update artifacts before creating metadata or uploading.
+"$ROOT_DIR/scripts/verify-online-update.sh" --local-only
+
 asset_name="Chiselo-$VERSION.dmg"
 latest_name="Chiselo-latest-macOS-$PUBLIC_ARCH.dmg"
 appcast_name="Chiselo-$VERSION-macOS-$PUBLIC_ARCH-appcast.xml"
@@ -119,6 +122,13 @@ if [[ "$PREPARE_ONLY" == "1" ]]; then
   echo "Manifest: $MANIFEST_PATH"
   exit 0
 fi
+
+# Public downloads must contain a signed, notarized artifact. Local metadata
+# preparation remains available before notarization, without uploading anything.
+codesign --verify --deep --strict "$APP_BUNDLE"
+codesign --verify --strict "$DMG_PATH"
+xcrun stapler validate "$DMG_PATH"
+spctl --assess --type open --context context:primary-signature --verbose=2 "$DMG_PATH"
 
 upload_object "$PREFIX/$asset_name" \
   "$DMG_PATH" \

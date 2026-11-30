@@ -1,9 +1,10 @@
 import CoreGraphics
 import Foundation
-import XCTest
+import Testing
 @testable import Chiselo
 
-final class EditorBridgeDecoderTests: XCTestCase {
+struct EditorBridgeDecoderTests {
+    @Test
     func testCompleteSelectionPayloadPreservesGeometryMetadataAndInspectorStyle() throws {
         let sourceItem: [String: Any] = [
             "id": "source-1",
@@ -113,31 +114,32 @@ final class EditorBridgeDecoderTests: XCTestCase {
             "path": "main > section:nth-child(2)",
             "element": element
         ])
-        let decoded = try XCTUnwrap(message.element)
-        let decodedStyle = try XCTUnwrap(decoded.style)
+        let decoded = try #require(message.element)
+        let decodedStyle = try #require(decoded.style)
 
-        XCTAssertEqual(message.type, "selectionChanged")
-        XCTAssertEqual(message.slideIndex, 2)
-        XCTAssertEqual(decoded.id, "node-42")
-        XCTAssertEqual(decoded.frame, EditorElementFrame(label: "Card", x: 11.5, y: 22, w: 320, h: 180))
-        XCTAssertEqual(decoded.editSafetyOperations, ["text", "42"])
-        XCTAssertEqual(decoded.sourceChildItems?.first?.depth, 2)
-        XCTAssertEqual(decoded.locked, false)
-        XCTAssertEqual(decoded.x, 12.5)
-        XCTAssertEqual(decodedStyle.paddingTop, 10)
-        XCTAssertEqual(decodedStyle.marginLeft, 4)
-        XCTAssertEqual(decodedStyle.display, "flex")
-        XCTAssertEqual(decodedStyle.flexDirection, "column")
-        XCTAssertEqual(decodedStyle.gap, 6)
-        XCTAssertEqual(decodedStyle.position, "relative")
-        XCTAssertEqual(decodedStyle.opacity, 0.75)
-        XCTAssertEqual(decodedStyle.letterSpacing, 0.25)
-        XCTAssertEqual(decodedStyle.cursor, "pointer")
-        XCTAssertEqual(decodedStyle.writebackRuleLine, 17)
-        XCTAssertEqual(decodedStyle.writebackMatchSummary?.selector, ".price")
-        XCTAssertEqual(decodedStyle.writebackMatchSummary?.count, 1)
+        #expect(message.type == "selectionChanged")
+        #expect(message.slideIndex == 2)
+        #expect(decoded.id == "node-42")
+        #expect(decoded.frame == EditorElementFrame(label: "Card", x: 11.5, y: 22, w: 320, h: 180))
+        #expect(decoded.editSafetyOperations == ["text", "42"])
+        #expect(decoded.sourceChildItems?.first?.depth == 2)
+        #expect(decoded.locked == false)
+        #expect(decoded.x == 12.5)
+        #expect(decodedStyle.paddingTop == 10)
+        #expect(decodedStyle.marginLeft == 4)
+        #expect(decodedStyle.display == "flex")
+        #expect(decodedStyle.flexDirection == "column")
+        #expect(decodedStyle.gap == 6)
+        #expect(decodedStyle.position == "relative")
+        #expect(decodedStyle.opacity == 0.75)
+        #expect(decodedStyle.letterSpacing == 0.25)
+        #expect(decodedStyle.cursor == "pointer")
+        #expect(decodedStyle.writebackRuleLine == 17)
+        #expect(decodedStyle.writebackMatchSummary?.selector == ".price")
+        #expect(decodedStyle.writebackMatchSummary?.count == 1)
     }
 
+    @Test
     func testMalformedElementAndNonFiniteGeometryAreRejected() {
         let validGeometry: [String: Any] = [
             "id": "node-1", "type": "html", "x": 0, "y": 0,
@@ -150,27 +152,31 @@ final class EditorBridgeDecoderTests: XCTestCase {
         var invalidNumericString = validGeometry
         invalidNumericString["w"] = "wide"
 
-        XCTAssertNil(EditorBridgeDecoder.element(missingRequiredField))
-        XCTAssertNil(EditorBridgeDecoder.element(nonFiniteGeometry))
-        XCTAssertNil(EditorBridgeDecoder.element(invalidNumericString))
-        XCTAssertNil(EditorBridgeDecoder.double(Double.nan))
-        XCTAssertNil(EditorBridgeDecoder.cgFloat("infinity"))
+        #expect(EditorBridgeDecoder.element(missingRequiredField) == nil)
+        #expect(EditorBridgeDecoder.element(nonFiniteGeometry) == nil)
+        #expect(EditorBridgeDecoder.element(invalidNumericString) == nil)
+        #expect(EditorBridgeDecoder.double(Double.nan) == nil)
+        #expect(EditorBridgeDecoder.double("1e100") == nil)
+        #expect(EditorBridgeDecoder.cgFloat("infinity") == nil)
+        #expect(EditorBridgeDecoder.int(1e100) == nil)
+        #expect(EditorBridgeDecoder.int(Int.max) == nil)
     }
 
+    @Test
     func testMalformedNestedItemsAreDroppedWithoutRejectingValidSiblings() throws {
         let items = EditorBridgeDecoder.sourceNodeItems([
             ["id": "bad", "tagName": "div", "label": "Missing path"],
             ["id": "good", "tagName": "p", "label": "Body", "path": "main > p", "canEditText": 1]
         ])
 
-        XCTAssertEqual(items?.map(\.id), ["good"])
-        XCTAssertEqual(items?.first?.canEditText, true)
-        XCTAssertNil(EditorBridgeDecoder.sourceNodeItems([
+        #expect(items?.map(\.id) == ["good"])
+        #expect(items?.first?.canEditText == true)
+        #expect(EditorBridgeDecoder.sourceNodeItems([
             ["id": "bad", "tagName": "div", "label": "Missing path"]
-        ]))
-        XCTAssertNil(EditorBridgeDecoder.stylesheetRuleMatchSummary(["selector": "  "]))
+        ]) == nil)
+        #expect(EditorBridgeDecoder.stylesheetRuleMatchSummary(["selector": "  "]) == nil)
 
-        let mapping = try XCTUnwrap(EditorBridgeDecoder.sourceDraftMappingSummary([
+        let mapping = try #require(EditorBridgeDecoder.sourceDraftMappingSummary([
             "preservedCount": "1",
             "addedCount": 0,
             "unmatchedCount": 0,
@@ -180,11 +186,11 @@ final class EditorBridgeDecoderTests: XCTestCase {
                 ["slot": "1", "kind": "invalid"]
             ]
         ]))
-        XCTAssertEqual(mapping.items.count, 1)
-        XCTAssertEqual(mapping.items.first?.score, 98)
-        XCTAssertFalse(mapping.hasStructureRisk)
-        XCTAssertNil(EditorBridgeDecoder.sourceDraftMappingSummary([
+        #expect(mapping.items.count == 1)
+        #expect(mapping.items.first?.score == 98)
+        #expect(!mapping.hasStructureRisk)
+        #expect(EditorBridgeDecoder.sourceDraftMappingSummary([
             "preservedCount": 1, "addedCount": 0, "unmatchedCount": 0
-        ]))
+        ]) == nil)
     }
 }

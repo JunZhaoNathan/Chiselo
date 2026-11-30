@@ -138,10 +138,16 @@ final class DigitalTransformationAcceptanceTest: NSObject, WKNavigationDelegate,
 
                 const exported = editor.exportHTML();
                 const after = editor.getHTMLSummary();
+                const exportedDocument = new DOMParser().parseFromString(exported, 'text/html');
+                const exportedImageSource = exportedDocument.querySelector('img.hero-visual')?.getAttribute('src') || '';
+                const exportedImagePayload = exportedImageSource.slice(exportedImageSource.indexOf(',') + 1);
+                const exportedSVG = /^data:image\\/svg\\+xml;base64,/i.test(exportedImageSource)
+                  ? atob(exportedImagePayload)
+                  : decodeURIComponent(exportedImagePayload);
                 const assertions = {
                   hasTenSlides: (exported.match(/class="slide/g) || []).length >= 10,
                   editedTitle: exported.includes('数字化转型路线图：调整版'),
-                  imageReplaced: exported.includes('data:image/svg+xml;base64') && exported.includes(visualBase64),
+                  imageReplaced: exportedSVG.trim() === visualSVG,
                   imageStyled: exported.includes('rgb(109, 80, 180)') && exported.includes('border-radius: 28px'),
                   metricGroup: metricGroup.type === 'html-group' && /3/.test(metricGroup.text || ''),
                   tableEdited: exported.includes('试点周期缩短 25%') && exported.includes('治理节奏月度复盘') && exported.includes('负责人'),
@@ -152,7 +158,19 @@ final class DigitalTransformationAcceptanceTest: NSObject, WKNavigationDelegate,
 
                 const failed = Object.entries(assertions).filter(([, value]) => !value);
                 if (failed.length) {
-                  throw new Error(JSON.stringify({ failed, assertions }));
+                  const exportedImage = editor.selectHTML('img.hero-visual');
+                  throw new Error(JSON.stringify({
+                    failed,
+                    assertions,
+                    exportedImageSource: exportedImage?.imageSource?.slice(0, 160),
+                    exportedImageSourceLength: exportedImage?.imageSource?.length,
+                    exportedImageTag: exported.match(/<img[^>]*hero-visual[^>]*>/i)?.[0]?.slice(0, 220),
+                    expectedImageSourceLength: visualBase64.length,
+                    exportedSVGLength: exportedSVG.length,
+                    expectedSVGLength: visualSVG.length,
+                    exportedSVGPrefix: exportedSVG.slice(0, 180),
+                    expectedSVGPrefix: visualSVG.slice(0, 180)
+                  }));
                 }
 
                 window.webkit.messageHandlers.acceptance.postMessage({

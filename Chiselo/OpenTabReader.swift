@@ -38,28 +38,3 @@ func readOpenTabPayload(_ url: URL) -> OpenTabReadResult {
         return .failure(filename: url.lastPathComponent, message: "Open failed for \(url.lastPathComponent): \(error.localizedDescription)")
     }
 }
-
-func readTextFile(at url: URL) throws -> String {
-    let data = try Data(contentsOf: url)
-    for encoding in textFileEncodingCandidates {
-        if let string = String(data: data, encoding: encoding) {
-            return string
-        }
-    }
-
-    throw CocoaError(.fileReadCorruptFile)
-}
-
-private let textFileEncodingCandidates: [String.Encoding] = [
-    .utf8,
-    .utf16,
-    .utf16LittleEndian,
-    .utf16BigEndian,
-    .utf32,
-    .utf32LittleEndian,
-    .utf32BigEndian,
-    .isoLatin1,
-    .windowsCP1252,
-    .ascii,
-    String.Encoding(rawValue: CFStringConvertEncodingToNSStringEncoding(CFStringEncoding(CFStringEncodings.GB_18030_2000.rawValue)))
-]

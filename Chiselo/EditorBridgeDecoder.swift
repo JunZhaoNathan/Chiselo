@@ -2,6 +2,8 @@ import CoreGraphics
 import Foundation
 
 enum EditorBridgeDecoder {
+    private static let maximumAbsoluteValue = 1_000_000_000.0
+
     static func selectionMessage(from body: [String: Any]) -> BridgeSelectionMessage {
         BridgeSelectionMessage(
             type: "selectionChanged",
@@ -233,18 +235,19 @@ enum EditorBridgeDecoder {
     }
 
     static func double(_ value: Any?) -> Double? {
+        let parsedValue: Double?
         switch value {
         case let double as Double:
-            return double.isFinite ? double : nil
+            parsedValue = double
         case let number as NSNumber:
-            let double = number.doubleValue
-            return double.isFinite ? double : nil
+            parsedValue = number.doubleValue
         case let string as String:
-            let double = Double(string)
-            return double?.isFinite == true ? double : nil
+            parsedValue = Double(string)
         default:
             return nil
         }
+        guard let parsedValue, parsedValue.isFinite, abs(parsedValue) <= maximumAbsoluteValue else { return nil }
+        return parsedValue
     }
 
     static func cgFloat(_ value: Any?) -> CGFloat? {
@@ -253,16 +256,21 @@ enum EditorBridgeDecoder {
     }
 
     static func int(_ value: Any?) -> Int? {
+        let parsedValue: Int?
         switch value {
         case let int as Int:
-            return int
+            parsedValue = int
         case let number as NSNumber:
-            return number.intValue
+            let double = number.doubleValue
+            guard double.isFinite, abs(double) <= maximumAbsoluteValue else { return nil }
+            parsedValue = Int(double)
         case let string as String:
-            return Int(string)
+            parsedValue = Int(string)
         default:
             return nil
         }
+        guard let parsedValue, abs(Double(parsedValue)) <= maximumAbsoluteValue else { return nil }
+        return parsedValue
     }
 
     static func bool(_ value: Any?) -> Bool? {

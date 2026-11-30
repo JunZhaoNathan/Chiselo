@@ -100,6 +100,13 @@ if [[ "$NOTARIZE_DMG" == "1" && "$SIGNING_IDENTITY" == "-" ]]; then
   exit 1
 fi
 
+if [[ "$NOTARIZE_DMG" == "1" && -z "$NOTARY_PROFILE" ]]; then
+  if [[ -z "$NOTARY_KEY" || -z "$NOTARY_KEY_ID" || -z "$NOTARY_ISSUER" || ! -f "$NOTARY_KEY" ]]; then
+    echo "Notarization requires CHISELO_NOTARY_PROFILE or an existing CHISELO_NOTARY_KEY with CHISELO_NOTARY_KEY_ID and CHISELO_NOTARY_ISSUER." >&2
+    exit 1
+  fi
+fi
+
 sign_app_bundle() {
   local target="$1"
   codesign --force --deep --options runtime "${CODESIGN_TIMESTAMP[@]}" --sign "$SIGNING_IDENTITY" "$target"
@@ -508,7 +515,11 @@ $UPDATE_PACKAGE_STATUS
 - 静态安全模式使用 WebKit 原生规则阻止远程页面、图片、样式、脚本、字体和媒体请求。
 - 只有用户明确确认后才进入可信兼容模式，启用脚本、表单和远程资源。
 - HTML 与本地 CSS 保存采用事务式写回；部分写入失败时自动回滚。
-- 新增正式 XCTest，并以示例页、运营看板、编辑简报和交付表单完成真实 HTML 零连带位移回归。
+- 自动化测试采用 Swift Testing，覆盖保存回滚、导航安全与标签页隔离，并验证示例页、运营看板、编辑简报和交付表单。
+- 改字保留行内文字自然折行；几何调整保留原有占位和变换，普通编辑不重复重算画布。
+- CSS 仅写回已编辑规则，保留其他规则及注释；无法安全匹配时使用对象内联样式。
+- 支持旧编码读取、UTF-8 声明同步与原生可搜索 PDF；PDF 中保留文字和链接。
+- Grid 尺寸保护可能固定当前列宽；主动修改父级、间距和布局属性后仍需复核响应式效果。
 
 主要能力
 --------
@@ -564,6 +575,13 @@ swift "$ROOT_DIR/scripts/chiselo-sparkle-tool.swift" write-appcast \
   --app-name "$APP_NAME" \
   --link "${CHISELO_PRODUCT_URL:-https://downloads.vellumloop.com/chiselo}"
 cp "$APPCAST_PATH" "$APPCAST_LATEST_PATH"
+
+echo "==> Verifying local update package"
+OUTPUT_DIR="$OUTPUT_DIR" CHISELO_APP_BUNDLE="$OUTPUT_APP_BUNDLE" \
+  CHISELO_VERSION="$VERSION" CHISELO_BUILD_NUMBER="$BUNDLE_VERSION" \
+  CHISELO_PUBLIC_ARCH="$PUBLIC_ARCH" CHISELO_SPARKLE_FEED_URL="$SPARKLE_FEED_URL" \
+  CHISELO_DOWNLOAD_URL="$DOWNLOAD_URL" \
+  "$ROOT_DIR/scripts/verify-online-update.sh" --local-only
 
 echo "Created: $OUTPUT_APP_BUNDLE"
 if [[ "$OUTPUT_DIR" != "$DEFAULT_OUTPUT_DIR" ]]; then

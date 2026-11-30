@@ -1,6 +1,14 @@
 import AppKit
 import Foundation
 
+func visualSnapshotSegmentOffsets(contentHeight: CGFloat, viewportHeight: CGFloat, limit: Int = 512) -> [CGFloat] {
+    guard contentHeight.isFinite, viewportHeight.isFinite, contentHeight > 0, viewportHeight > 0 else { return [] }
+    let count = ceil(contentHeight / viewportHeight)
+    guard count <= CGFloat(limit) else { return [] }
+    let maxOffset = max(0, contentHeight - viewportHeight)
+    return (0..<max(1, Int(count))).map { min(maxOffset, CGFloat($0) * viewportHeight) }
+}
+
 struct HTMLVisualSnapshotPair: Equatable {
     var baseline: NSImage?
     var current: NSImage?

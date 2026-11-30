@@ -21,17 +21,28 @@ enum HTMLRuntimeSecurityPolicy {
     ]
     """
 
+    private static let bridgeMessageTypes: Set<String> = [
+        "bridgeReady",
+        "selectionChanged",
+        "deckChanged",
+        "htmlTreeChanged",
+        "htmlDiagnosticsChanged",
+        "historyChanged",
+        "documentDirty",
+        "documentClean",
+        "requestReplaceImage"
+    ]
+
     static func allowsNavigation(
         to url: URL?,
         isMainFrame: Bool,
         mode: HTMLRuntimeSecurityMode,
         editorURL: URL?
     ) -> Bool {
-        guard let url else { return true }
+        guard let url else { return false }
 
         if isMainFrame {
-            guard url.isFileURL, let editorURL else { return false }
-            return url.standardizedFileURL == editorURL.standardizedFileURL
+            return isEditorDocumentURL(url, editorURL: editorURL)
         }
 
         guard mode == .isolated else { return true }
@@ -42,58 +53,157 @@ enum HTMLRuntimeSecurityPolicy {
             return true
         }
     }
+
+    static func isEditorDocumentURL(_ url: URL?, editorURL: URL?) -> Bool {
+        guard let url, url.isFileURL, let editorURL, editorURL.isFileURL else { return false }
+        return url.standardizedFileURL == editorURL.standardizedFileURL
+    }
+
+    static func allowsBridgeMessage(
+        name: String,
+        body: Any,
+        isMainFrame: Bool,
+        frameURL: URL?,
+        documentURL: URL?,
+        mode: HTMLRuntimeSecurityMode,
+        editorURL: URL?
+    ) -> Bool {
+        guard name == "chiselo",
+              isMainFrame,
+              let body = body as? [String: Any],
+              let type = body["type"] as? String,
+              bridgeMessageTypes.contains(type),
+              JSONSerialization.isValidJSONObject(body),
+              allowsNavigation(
+                to: frameURL,
+                isMainFrame: true,
+                mode: mode,
+                editorURL: editorURL
+              ),
+              allowsNavigation(
+                to: documentURL,
+                isMainFrame: true,
+                mode: mode,
+                editorURL: editorURL
+              ) else {
+            return false
+        }
+
+        return true
+    }
 }
 
 @MainActor
 final class HTMLRuntimeSecurityController {
-    private var installedRuleList: WKContentRuleList?
-    private var requestGeneration = 0
+    typealias RuleListCompiler = (@escaping (WKContentRuleList?, Error?) -> Void) -> Void
+
+    private(set) var installedRuleList: WKContentRuleList?
+    private var pendingRequest: PendingRuntimeSecurityRequest?
+
+    init() {
+        self.compileRuleList = { completion in
+            Task { @MainActor in
+                guard let store = WKContentRuleListStore.default() else {
+                    completion(nil, HTMLRuntimeSecurityError.ruleListUnavailable)
+                    return
+                }
+                store.compileContentRuleList(
+                    forIdentifier: HTMLRuntimeSecurityPolicy.ruleListIdentifier,
+                    encodedContentRuleList: HTMLRuntimeSecurityPolicy.remoteResourceBlockingRules
+                ) { ruleList, error in
+                    completion(ruleList, error)
+                }
+            }
+        }
+    }
+
+    init(compileRuleList: @escaping RuleListCompiler) {
+        self.compileRuleList = compileRuleList
+    }
+
+    private let compileRuleList: RuleListCompiler
 
     func apply(
         _ mode: HTMLRuntimeSecurityMode,
         to userContentController: WKUserContentController,
         completion: @escaping (Result<Void, Error>) -> Void
     ) {
-        requestGeneration += 1
-        let generation = requestGeneration
-
-        if let installedRuleList {
-            userContentController.remove(installedRuleList)
-            self.installedRuleList = nil
-        }
+        let supersededRequest = pendingRequest
+        pendingRequest = nil
+        supersededRequest?.complete(.failure(HTMLRuntimeSecurityError.requestSuperseded))
 
         guard mode == .isolated else {
+            if let installedRuleList {
+                userContentController.remove(installedRuleList)
+                self.installedRuleList = nil
+            }
             completion(.success(()))
             return
         }
 
-        WKContentRuleListStore.default().compileContentRuleList(
-            forIdentifier: HTMLRuntimeSecurityPolicy.ruleListIdentifier,
-            encodedContentRuleList: HTMLRuntimeSecurityPolicy.remoteResourceBlockingRules
-        ) { [weak self, weak userContentController] ruleList, error in
+        let request = PendingRuntimeSecurityRequest(completion: completion)
+        pendingRequest = request
+
+        compileRuleList { [weak self, weak userContentController] ruleList, error in
             DispatchQueue.main.async {
-                guard let self, generation == self.requestGeneration else { return }
+                guard let self else {
+                    request.complete(.failure(HTMLRuntimeSecurityError.controllerUnavailable))
+                    return
+                }
+                guard self.pendingRequest === request else { return }
+                self.pendingRequest = nil
+
                 if let error {
-                    completion(.failure(error))
+                    request.complete(.failure(error))
                     return
                 }
                 guard let ruleList, let userContentController else {
-                    completion(.failure(HTMLRuntimeSecurityError.ruleListUnavailable))
+                    request.complete(.failure(HTMLRuntimeSecurityError.ruleListUnavailable))
                     return
                 }
-                userContentController.add(ruleList)
+
+                if let installedRuleList = self.installedRuleList {
+                    if installedRuleList !== ruleList {
+                        userContentController.add(ruleList)
+                        userContentController.remove(installedRuleList)
+                    }
+                } else {
+                    userContentController.add(ruleList)
+                }
                 self.installedRuleList = ruleList
-                completion(.success(()))
+                request.complete(.success(()))
             }
         }
     }
 }
 
-enum HTMLRuntimeSecurityError: LocalizedError {
+@MainActor
+private final class PendingRuntimeSecurityRequest {
+    private var isCompleted = false
+    private let completion: (Result<Void, Error>) -> Void
+
+    init(completion: @escaping (Result<Void, Error>) -> Void) {
+        self.completion = completion
+    }
+
+    func complete(_ result: Result<Void, Error>) {
+        guard !isCompleted else { return }
+        isCompleted = true
+        completion(result)
+    }
+}
+
+enum HTMLRuntimeSecurityError: LocalizedError, Equatable {
+    case requestSuperseded
+    case controllerUnavailable
     case ruleListUnavailable
 
     var errorDescription: String? {
         switch self {
+        case .requestSuperseded:
+            return "安全模式请求已被更新的请求取代。"
+        case .controllerUnavailable:
+            return "安全模式控制器已不可用。"
         case .ruleListUnavailable:
             return "无法安装静态安全模式的网络隔离规则。"
         }

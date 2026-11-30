@@ -2,6 +2,32 @@
 
 All notable changes to Chiselo will be documented here.
 
+## 0.1.29
+
+- Recover from document snapshot and policy failures during HTML runtime mode changes, keeping the current tab and its unsaved edits available for retry.
+- Apply inspector edits as inline styles when a linked stylesheet is outside the document directory; shared stylesheets still render and remain unchanged on save.
+- Hardened HTML tab sessions and bridge input validation, preserved PDF text and links, and improved editable PPTX handling and document encoding.
+
+See [release notes](../releases/RELEASE_NOTES_0.1.29_PREVIEW.md).
+
+## 0.1.28 - 2026-10-15
+
+- Published the Developer ID signed and Apple-notarized arm64 package and Sparkle feed. Online appcast bytes and both download checksums match the final local package.
+
+- Migrated all 16 native tests to Swift Testing with Swift 6+ tooling so the complete gate can run on Command Line Tools. Public uploads now require valid signatures, a stapled notarization ticket, and Gatekeeper acceptance.
+- Clarified update-check messaging when the installed build is newer than the latest online release.
+- Preserve Sparkle application updates; skip updater startup in development bundles with missing configuration. Validate signed update artifacts after packaging and before upload, including item/enclosure version agreement, with offline update regressions.
+- Fixed flow-edit instability without changing version/build: preserve content-box dimensions and existing transforms during geometry edits; stabilize Flex/Grid text frames; preserve native inline wrapping; avoid routine canvas remeasurement while editing.
+- Added inline-text geometry guidance and fixed-frame overflow feedback to the inspector, plus WKWebView regressions for eight flow/gesture/editing scenarios.
+- Source preservation, persistent tab history, contiguous visual review, and native searchable PDF.
+- Match CSS source spans within their grouping context; unsupported structures use inline style for inspector edits.
+- Preserve saved CSS in later DOM exports and undo snapshots; recover a visual baseline when retained history is invalid.
+- Limit encoding updates to actual metadata declarations, preserving descriptions, comments, and text examples.
+- Keep external CSS charset declarations consistent with UTF-8 save bytes without repeated writebacks.
+- Hide export scrollbars and crop native PDF pages to their measured bounds, including pages offset by collapsed margins.
+
+See [release notes](../releases/RELEASE_NOTES_0.1.28_PREVIEW.md) and [review evidence](REVIEW_0.1.28.md).
+
 ## 0.1.26 - 2026-09-22
 
 - Prevented the document roots from being selected, edited, moved, duplicated,

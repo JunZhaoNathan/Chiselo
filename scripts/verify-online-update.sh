@@ -1,6 +1,16 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
+LOCAL_ONLY=0
+if [[ "${1:-}" == "--local-only" ]]; then
+  LOCAL_ONLY=1
+  shift
+fi
+if (( $# > 0 )); then
+  echo "Usage: scripts/verify-online-update.sh [--local-only]" >&2
+  exit 2
+fi
+
 ROOT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")/.." && pwd)"
 OUTPUT_DIR="${OUTPUT_DIR:-$ROOT_DIR/outputs}"
 DEFAULT_VERSION="$(node -p "require(process.argv[1]).version" "$ROOT_DIR/config/release.json")"
@@ -80,6 +90,11 @@ swift "$ROOT_DIR/scripts/chiselo-sparkle-tool.swift" verify-appcast \
   --bundle-version "$BUNDLE_VERSION" \
   --download-url "$DMG_URL"
 
+if [[ "$LOCAL_ONLY" == "1" ]]; then
+  echo "Local update package OK: $VERSION ($BUNDLE_VERSION)"
+  exit 0
+fi
+
 expected_size="$(stat -f '%z' "$DMG_PATH")"
 temporary_directory="$(mktemp -d /tmp/chiselo-update-verification.XXXXXX)"
 trap 'rm -rf "$temporary_directory"' EXIT
@@ -88,28 +103,6 @@ online_versioned_dmg="$temporary_directory/versioned.dmg"
 online_latest_dmg="$temporary_directory/latest.dmg"
 
 curl -fsSL --connect-timeout 20 --max-time 60 "$FEED_URL" -o "$online_feed_path"
-feed="$(<"$online_feed_path")"
-
-if [[ "$feed" != *"<sparkle:shortVersionString>$VERSION</sparkle:shortVersionString>"* ]]; then
-  echo "Online appcast does not advertise version $VERSION: $FEED_URL" >&2
-  exit 1
-fi
-
-if [[ "$feed" != *"<sparkle:version>$BUNDLE_VERSION</sparkle:version>"* ]]; then
-  echo "Online appcast does not advertise bundle version $BUNDLE_VERSION: $FEED_URL" >&2
-  exit 1
-fi
-
-if [[ "$feed" != *"url=\"$DMG_URL\""* ]]; then
-  echo "Online appcast does not point at $DMG_URL" >&2
-  exit 1
-fi
-
-if [[ "$feed" != *"length=\"$expected_size\""* ]]; then
-  echo "Online appcast length does not match local DMG size $expected_size" >&2
-  exit 1
-fi
-
 if ! cmp -s "$APPCAST_PATH" "$online_feed_path"; then
   echo "Online appcast bytes do not match the locally signed appcast." >&2
   exit 1

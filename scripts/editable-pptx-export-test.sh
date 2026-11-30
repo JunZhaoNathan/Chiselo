@@ -26,12 +26,14 @@ xmllint --noout \
 
 match_count() {
   local pattern="$1"
+  local count
 
   if command -v rg >/dev/null 2>&1; then
-    rg -o "$pattern" "$WORK_DIR/ppt/slides" | wc -l | tr -d ' '
+    count="$( { rg -o "$pattern" "$WORK_DIR/ppt/slides" || [[ $? -eq 1 ]]; } | wc -l | tr -d ' ')"
   else
-    grep -RhoE "$pattern" "$WORK_DIR/ppt/slides" | wc -l | tr -d ' '
+    count="$( { grep -RhoE "$pattern" "$WORK_DIR/ppt/slides" || [[ $? -eq 1 ]]; } | wc -l | tr -d ' ')"
   fi
+  printf '%s' "$count"
 }
 
 shape_count="$(match_count '<p:sp[ >]')"
@@ -39,7 +41,7 @@ text_count="$(match_count '<a:t>')"
 picture_count="$(match_count '<p:pic')"
 page_count="$(find "$WORK_DIR/ppt/slides" -maxdepth 1 -name 'slide*.xml' | wc -l | tr -d ' ')"
 
-if [[ "$page_count" -lt 1 || "$shape_count" -lt 10 || "$text_count" -lt 10 ]]; then
+if [[ "$page_count" -lt 1 || "$shape_count" -lt 10 || "$text_count" -lt 10 || "$picture_count" -lt 1 ]]; then
   echo "Editable PPTX object check failed: pages=$page_count shapes=$shape_count text=$text_count pictures=$picture_count" >&2
   exit 1
 fi

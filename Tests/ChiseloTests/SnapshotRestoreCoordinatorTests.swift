@@ -1,26 +1,22 @@
 import Foundation
-import XCTest
+import Testing
 @testable import Chiselo
 
-final class SnapshotRestoreCoordinatorTests: XCTestCase {
+struct SnapshotRestoreCoordinatorTests {
+    @Test
     func testRestoreAtomicallyReplacesDestination() throws {
-        try withFixture { fixture in
+        try withFixture { (fixture: Fixture) throws -> Void in
             try restoreSnapshotFile(from: fixture.snapshotURL, to: fixture.destinationURL)
 
-            XCTAssertEqual(
-                try String(contentsOf: fixture.destinationURL, encoding: .utf8),
-                "snapshot"
-            )
-            XCTAssertEqual(
-                try String(contentsOf: fixture.snapshotURL, encoding: .utf8),
-                "snapshot"
-            )
+            #expect(try String(contentsOf: fixture.destinationURL, encoding: .utf8) == "snapshot")
+            #expect(try String(contentsOf: fixture.snapshotURL, encoding: .utf8) == "snapshot")
         }
     }
 
+    @Test
     func testFailedCommitRestoresOriginalDestination() throws {
-        try withFixture { fixture in
-            XCTAssertThrowsError(
+        try withFixture { (fixture: Fixture) throws -> Void in
+            do {
                 try restoreSnapshotFile(
                     from: fixture.snapshotURL,
                     to: fixture.destinationURL,
@@ -29,21 +25,17 @@ final class SnapshotRestoreCoordinatorTests: XCTestCase {
                         throw InjectedFailure.commit
                     }
                 )
-            ) { error in
+                Issue.record("Expected the injected snapshot commit failure")
+            } catch {
                 guard case SnapshotRestoreError.transactionFailed(_, let rollbackFailure) = error else {
-                    return XCTFail("Unexpected error: \(error)")
+                    Issue.record("Unexpected error: \(error)")
+                    return
                 }
-                XCTAssertNil(rollbackFailure)
+                #expect(rollbackFailure == nil)
             }
 
-            XCTAssertEqual(
-                try String(contentsOf: fixture.destinationURL, encoding: .utf8),
-                "original"
-            )
-            XCTAssertEqual(
-                try String(contentsOf: fixture.snapshotURL, encoding: .utf8),
-                "snapshot"
-            )
+            #expect(try String(contentsOf: fixture.destinationURL, encoding: .utf8) == "original")
+            #expect(try String(contentsOf: fixture.snapshotURL, encoding: .utf8) == "snapshot")
         }
     }
 
@@ -59,7 +51,7 @@ final class SnapshotRestoreCoordinatorTests: XCTestCase {
     private func withFixture(_ body: (Fixture) throws -> Void) throws {
         let fileManager = FileManager.default
         let directory = fileManager.temporaryDirectory
-            .appendingPathComponent("chiselo-restore-xctest-\(UUID().uuidString)", isDirectory: true)
+            .appendingPathComponent("chiselo-restore-tests-\(UUID().uuidString)", isDirectory: true)
         try fileManager.createDirectory(at: directory, withIntermediateDirectories: true)
         defer { try? fileManager.removeItem(at: directory) }
 
